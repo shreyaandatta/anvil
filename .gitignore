@@ -1,0 +1,11 @@
+# Build artifacts
+*.bin
+/anvil
+/anvil-data/
+/dist/
+
+# Store data is never committed
+*.data
+/testdata/scratch/
+
+.DS_Store
