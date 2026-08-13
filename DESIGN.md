@@ -85,13 +85,14 @@ compaction and to make snapshot reads possible later.
 
 ## 5. Scope tiers — ship in this order
 
-**Tier 0 — a working durable store, in a weekend.** Bitcask model: append-only log plus an
+**Tier 0 — a working durable store, in a weekend. Done.** Bitcask model: append-only log plus an
 in-memory hash index, recovery by replaying the log at startup. Get, Put, Delete. No
 compaction, unbounded disk growth, entire keyspace must fit in RAM. *All true, all stated,
 and it is a real durable database.* Ship this before touching anything else.
 
 **Tier 1 — the LSM shape.** WAL + skip-list memtable + SSTable flush + bloom filters +
-recovery. Start emitting visualizer events here even though nothing consumes them yet.
+recovery. **Done** — see `results/crash_kill9.md`. Start emitting visualizer events here
+even though nothing consumes them yet.
 
 **Tier 2 — compaction.** Size-tiered first (simpler). Tombstones. MANIFEST/CURRENT for
 atomic metadata updates. Range iterators via a merging iterator across levels. **Build the

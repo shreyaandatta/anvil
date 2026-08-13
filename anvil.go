@@ -1,19 +1,30 @@
-// Package store implements Anvil's Tier 0 storage engine: an append-only log
-// on disk with an in-memory index from key to file offset (the Bitcask model).
+// Package anvil implements an embedded LSM-tree key-value store.
 //
 // The durability contract, stated so that it can be tested:
 //
-//	A Put or Delete that returns nil has been fsynced to the log and will
-//	survive process death.
+//	A Put or Delete that returns nil has been fsynced to the write-ahead log
+//	and will survive process death.
 //
-// That holds only when the store was opened with Sync: true. With Sync: false
-// a write is durable when the OS decides it is, which is a legitimate mode to
-// offer and a dishonest one to leave unstated.
+// That holds when the store is opened with Sync: true, which is the default.
+// With Sync: false a write is durable when the OS decides it is, which is a
+// legitimate mode to offer and a dishonest one to leave unstated.
 //
-// Known Tier 0 limits, all deliberate: the whole keyspace must fit in memory,
-// the log grows without bound because nothing compacts it, and there is a
-// single log file rather than a memtable/SSTable hierarchy. Tier 1 addresses
-// the second and third.
+// # Shape
+//
+// Writes go to the write-ahead log and then into a sorted in-memory memtable.
+// When the memtable passes its size threshold it is written out as an SSTable —
+// sorted, immutable, with its own Bloom filter — and the log is truncated.
+// Reads consult the memtable first, then each SSTable newest to oldest, and
+// stop at the first table that knows the key.
+//
+// # Ordering, which is the whole game
+//
+// A flush must make the SSTable durable *before* the log is truncated. Do it the
+// other way round and a crash in between loses everything the log was holding.
+// Doing it in this order can leave the same data in both places after a crash,
+// which is harmless: replay puts it in the memtable, and the memtable wins.
+//
+// Anvil prefers a recoverable duplicate to an unrecoverable gap, every time.
 package anvil
 
 import (
@@ -23,13 +34,20 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 
+	"github.com/shreyaandatta/anvil/internal/memtable"
 	"github.com/shreyaandatta/anvil/internal/record"
+	"github.com/shreyaandatta/anvil/internal/sstable"
 )
 
-// DataFile is the name of the log inside the store directory.
-const DataFile = "anvil.data"
+// WALFile is the name of the write-ahead log inside the store directory.
+const WALFile = "anvil.wal"
+
+const sstExt = ".sst"
 
 var (
 	// ErrNotFound means the key is not present.
@@ -41,90 +59,155 @@ var (
 // Options configures a store.
 type Options struct {
 	// Sync fsyncs the log before every write returns. This is what makes the
-	// durability contract in the package doc true. Turning it off makes writes
-	// dramatically faster and the contract false.
+	// durability contract in the package doc true.
 	Sync bool
+
+	// MemtableSize is the threshold in bytes of key and value payload at which
+	// the memtable is flushed to an SSTable. Zero means the default.
+	MemtableSize int64
 }
+
+// DefaultMemtableSize is the flush threshold when none is given.
+const DefaultMemtableSize = 4 << 20
 
 // DefaultOptions is durable by default. A store that loses acknowledged writes
 // unless you opt in to safety has the default the wrong way round.
 func DefaultOptions() Options {
-	return Options{Sync: true}
+	return Options{Sync: true, MemtableSize: DefaultMemtableSize}
 }
 
-// entry locates one live record in the log.
-type entry struct {
-	offset int64
-	size   int32
-}
-
-// Store is an embedded key-value store.
+// Store is an embedded LSM key-value store.
 type Store struct {
 	mu   sync.RWMutex
 	dir  string
-	f    *os.File
 	opts Options
 
-	index map[string]entry
-	off   int64  // offset at which the next record will be written
-	seq   uint64 // monotonic sequence number of the last write
-	dead  int64  // bytes belonging to superseded records, for future compaction
+	wal    *os.File
+	walOff int64
 
-	closed bool
+	mem *memtable.Table
+
+	// tables holds the SSTables newest first, which is also the order a read
+	// must consult them in.
+	tables []*sstable.Reader
+	nextID uint64
+
+	seq     uint64
+	flushes int
+	closed  bool
 }
 
-// Open opens or creates a store in dir, replaying the log to rebuild the index.
+// Open opens or creates a store in dir.
 //
-// If the process previously died mid-append, the trailing partial record is
-// discarded and the file truncated to the last whole record. That is a normal
+// It loads every SSTable it finds, then replays the write-ahead log into a fresh
+// memtable. If the process previously died mid-append, the trailing partial
+// record is discarded and the log truncated to the last whole record — a normal
 // recovery, not an error.
 func Open(dir string, opts Options) (*Store, error) {
+	if opts.MemtableSize <= 0 {
+		opts.MemtableSize = DefaultMemtableSize
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("anvil: create dir: %w", err)
 	}
 
-	path := filepath.Join(dir, DataFile)
+	s := &Store{
+		dir:  dir,
+		opts: opts,
+		mem:  memtable.New(),
+	}
+
+	if err := s.openTables(); err != nil {
+		return nil, err
+	}
+
+	path := filepath.Join(dir, WALFile)
 	created := false
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		created = true
 	}
-
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
-		return nil, fmt.Errorf("anvil: open log: %w", err)
+		s.closeTables()
+		return nil, fmt.Errorf("anvil: open wal: %w", err)
 	}
+	s.wal = f
 
-	s := &Store{
-		dir:   dir,
-		f:     f,
-		opts:  opts,
-		index: make(map[string]entry),
-	}
-
-	// Creating a file is not durable until the *directory* is fsynced. Syncing
-	// only the file leaves a store that can vanish entirely on power loss —
-	// the most commonly missed step in hobby storage engines.
+	// Creating a file is not durable until the directory is fsynced. Syncing
+	// only the file leaves a store that can vanish entirely on power loss.
 	if created {
 		if err := syncDir(dir); err != nil {
 			f.Close()
+			s.closeTables()
 			return nil, err
 		}
 	}
 
-	if err := s.replay(); err != nil {
+	if err := s.replayWAL(); err != nil {
 		f.Close()
+		s.closeTables()
 		return nil, err
 	}
 	return s, nil
 }
 
-// replay rebuilds the index by scanning the log from the start, and truncates
-// any torn tail left behind by a crash.
-func (s *Store) replay() error {
-	if _, err := s.f.Seek(0, io.SeekStart); err != nil {
+// openTables finds every SSTable in the directory and opens it. Filenames are
+// zero-padded ids, so sorting them descending puts the newest first — which is
+// the order reads must walk them in.
+func (s *Store) openTables() error {
+	ents, err := os.ReadDir(s.dir)
+	if err != nil {
+		return fmt.Errorf("anvil: read dir: %w", err)
+	}
+
+	var ids []uint64
+	for _, e := range ents {
+		if e.IsDir() {
+			continue
+		}
+		// Debris from a crash partway through a flush. Whatever it held is
+		// still in the write-ahead log — the log is truncated only after the
+		// table is renamed into place — so deleting it loses nothing.
+		//
+		// Leaving it would be worse than untidy: the store would try to open a
+		// half-written table on every start and refuse to come up at all.
+		if strings.HasSuffix(e.Name(), sstExt+sstable.TmpSuffix) {
+			os.Remove(filepath.Join(s.dir, e.Name()))
+			continue
+		}
+		if !strings.HasSuffix(e.Name(), sstExt) {
+			continue
+		}
+		id, err := strconv.ParseUint(strings.TrimSuffix(e.Name(), sstExt), 10, 64)
+		if err != nil {
+			continue // not one of ours
+		}
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] > ids[j] })
+
+	for _, id := range ids {
+		r, err := sstable.Open(filepath.Join(s.dir, tableName(id)))
+		if err != nil {
+			s.closeTables()
+			return fmt.Errorf("anvil: open table %d: %w", id, err)
+		}
+		s.tables = append(s.tables, r)
+		if id >= s.nextID {
+			s.nextID = id + 1
+		}
+	}
+	return nil
+}
+
+func tableName(id uint64) string { return fmt.Sprintf("%06d%s", id, sstExt) }
+
+// replayWAL rebuilds the memtable and truncates any torn tail.
+func (s *Store) replayWAL() error {
+	if _, err := s.wal.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("anvil: seek: %w", err)
 	}
-	r := bufio.NewReaderSize(s.f, 1<<16)
+	r := bufio.NewReaderSize(s.wal, 1<<16)
 
 	var off int64
 	for {
@@ -134,10 +217,10 @@ func (s *Store) replay() error {
 		}
 		if errors.Is(err, record.ErrTorn) || errors.Is(err, record.ErrBadOp) {
 			// The tail is not trustworthy. Everything before this offset is.
-			if truncErr := s.f.Truncate(off); truncErr != nil {
+			if truncErr := s.wal.Truncate(off); truncErr != nil {
 				return fmt.Errorf("anvil: truncate torn tail: %w", truncErr)
 			}
-			if syncErr := s.f.Sync(); syncErr != nil {
+			if syncErr := s.wal.Sync(); syncErr != nil {
 				return fmt.Errorf("anvil: sync after truncate: %w", syncErr)
 			}
 			break
@@ -146,25 +229,19 @@ func (s *Store) replay() error {
 			return fmt.Errorf("anvil: replay at offset %d: %w", off, err)
 		}
 
-		key := string(rec.Key)
-		if prev, ok := s.index[key]; ok {
-			s.dead += int64(prev.size)
-		}
 		switch rec.Op {
 		case record.OpPut:
-			s.index[key] = entry{offset: off, size: int32(n)}
+			s.mem.Put(rec.Key, rec.Value)
 		case record.OpDelete:
-			delete(s.index, key)
-			s.dead += int64(n) // the tombstone is itself garbage once applied
+			s.mem.Delete(rec.Key)
 		}
-
 		if rec.Seq > s.seq {
 			s.seq = rec.Seq
 		}
 		off += int64(n)
 	}
 
-	s.off = off
+	s.walOff = off
 	return nil
 }
 
@@ -173,19 +250,22 @@ func (s *Store) Put(key, value []byte) error {
 	if len(key) == 0 {
 		return errors.New("anvil: empty key")
 	}
-	return s.append(record.OpPut, key, value)
+	return s.write(record.OpPut, key, value)
 }
 
-// Delete removes key. Deleting a key that is not present is not an error, but
-// it still writes a tombstone — recovery has to learn about the delete too.
+// Delete removes key.
+//
+// This writes a tombstone rather than erasing anything. The key may also live in
+// an SSTable below, and only a record saying "this is gone" can hide it — drop
+// the tombstone and the old value comes back.
 func (s *Store) Delete(key []byte) error {
 	if len(key) == 0 {
 		return errors.New("anvil: empty key")
 	}
-	return s.append(record.OpDelete, key, nil)
+	return s.write(record.OpDelete, key, nil)
 }
 
-func (s *Store) append(op record.Op, key, value []byte) error {
+func (s *Store) write(op record.Op, key, value []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -193,125 +273,223 @@ func (s *Store) append(op record.Op, key, value []byte) error {
 	}
 
 	s.seq++
-	buf, err := record.Encode(record.Record{
-		Seq:   s.seq,
-		Op:    op,
-		Key:   key,
-		Value: value,
-	})
+	buf, err := record.Encode(record.Record{Seq: s.seq, Op: op, Key: key, Value: value})
 	if err != nil {
 		s.seq--
 		return err
 	}
 
-	n, err := s.f.WriteAt(buf, s.off)
+	n, err := s.wal.WriteAt(buf, s.walOff)
 	if err != nil {
-		// The write may have landed partially. Roll the offset back so the next
-		// append overwrites the fragment; the checksum would reject it on
-		// replay anyway, but leaving garbage in the middle of the log would
-		// truncate everything after it.
-		return fmt.Errorf("anvil: write: %w", err)
+		return fmt.Errorf("anvil: write wal: %w", err)
 	}
-
 	if s.opts.Sync {
-		if err := s.f.Sync(); err != nil {
-			return fmt.Errorf("anvil: sync: %w", err)
+		if err := s.wal.Sync(); err != nil {
+			return fmt.Errorf("anvil: sync wal: %w", err)
 		}
 	}
+	s.walOff += int64(n)
 
-	k := string(key)
-	if prev, ok := s.index[k]; ok {
-		s.dead += int64(prev.size)
-	}
+	// The write is durable now. Only after that does it become visible.
 	switch op {
 	case record.OpPut:
-		s.index[k] = entry{offset: s.off, size: int32(n)}
+		s.mem.Put(key, value)
 	case record.OpDelete:
-		delete(s.index, k)
-		s.dead += int64(n)
+		s.mem.Delete(key)
 	}
-	s.off += int64(n)
+
+	if s.mem.Bytes() >= s.opts.MemtableSize {
+		return s.flushLocked()
+	}
 	return nil
 }
 
-// Get returns the value for key, or ErrNotFound.
+// flushLocked writes the memtable out as an SSTable and truncates the log.
 //
-// The returned slice is a copy and is safe for the caller to retain.
+// The order here is the load-bearing part. See the package doc.
+func (s *Store) flushLocked() error {
+	if s.mem.Len() == 0 {
+		return nil
+	}
+
+	id := s.nextID
+	path := filepath.Join(s.dir, tableName(id))
+	w, err := sstable.NewWriter(path, s.mem.Len())
+	if err != nil {
+		return err
+	}
+	for _, e := range s.mem.Scan() {
+		if err := w.Add(e.Key, e.Value, e.Deleted); err != nil {
+			w.Abort()
+			return err
+		}
+	}
+	// Close fsyncs the table.
+	if err := w.Close(); err != nil {
+		w.Abort()
+		return err
+	}
+	// And the directory, or the file's existence is not durable.
+	if err := syncDir(s.dir); err != nil {
+		return err
+	}
+
+	r, err := sstable.Open(path)
+	if err != nil {
+		return fmt.Errorf("anvil: reopen flushed table: %w", err)
+	}
+
+	// Only now, with the table durable and readable, is the log expendable.
+	if err := s.wal.Truncate(0); err != nil {
+		r.Close()
+		return fmt.Errorf("anvil: truncate wal: %w", err)
+	}
+	if err := s.wal.Sync(); err != nil {
+		r.Close()
+		return fmt.Errorf("anvil: sync wal after truncate: %w", err)
+	}
+
+	s.tables = append([]*sstable.Reader{r}, s.tables...)
+	s.nextID = id + 1
+	s.walOff = 0
+	s.mem = memtable.New()
+	s.flushes++
+	return nil
+}
+
+// Flush writes the current memtable out as an SSTable, even if it has not
+// reached the size threshold.
+func (s *Store) Flush() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return ErrClosed
+	}
+	return s.flushLocked()
+}
+
+// Get returns the value for key, or ErrNotFound.
 func (s *Store) Get(key []byte) ([]byte, error) {
 	s.mu.RLock()
+	defer s.mu.RUnlock()
 	if s.closed {
-		s.mu.RUnlock()
 		return nil, ErrClosed
 	}
-	e, ok := s.index[string(key)]
-	f := s.f
-	s.mu.RUnlock()
 
-	if !ok {
-		return nil, ErrNotFound
+	// The memtable holds the newest version of everything it knows about.
+	if val, deleted, found := s.mem.Get(key); found {
+		if deleted {
+			return nil, ErrNotFound
+		}
+		return append([]byte(nil), val...), nil
 	}
 
-	buf := make([]byte, e.size)
-	if _, err := f.ReadAt(buf, e.offset); err != nil {
-		return nil, fmt.Errorf("anvil: read at %d: %w", e.offset, err)
+	// Then the tables, newest first. The first table that knows the key wins —
+	// including when what it knows is a tombstone, which is what stops an older
+	// table's value from resurfacing.
+	for _, t := range s.tables {
+		val, deleted, found, err := t.Get(key)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			if deleted {
+				return nil, ErrNotFound
+			}
+			return val, nil
+		}
 	}
-	rec, err := record.Decode(buf)
-	if err != nil {
-		return nil, fmt.Errorf("anvil: decode at %d: %w", e.offset, err)
-	}
-	if rec.Op == record.OpDelete {
-		return nil, ErrNotFound
-	}
-	return rec.Value, nil
+	return nil, ErrNotFound
 }
 
-// Has reports whether key is present, without reading the value off disk.
+// Has reports whether key is present.
 func (s *Store) Has(key []byte) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, ok := s.index[string(key)]
-	return ok
+	_, err := s.Get(key)
+	return err == nil
 }
 
-// Keys returns every live key. Order is unspecified — Tier 0 has no sorted
-// structure, which is exactly what Tier 1's memtable exists to fix.
+// Keys returns every live key in ascending order.
+//
+// This merges the memtable with every SSTable, so it costs a full scan of the
+// store. It exists for tests and small stores; Tier 2's iterators will make it
+// cheap.
 func (s *Store) Keys() []string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	keys := make([]string, 0, len(s.index))
-	for k := range s.index {
-		keys = append(keys, k)
+
+	// Walk newest to oldest and keep only the first opinion about each key,
+	// which is the same precedence rule Get uses.
+	type verdict struct{ deleted bool }
+	seen := map[string]verdict{}
+
+	for _, e := range s.mem.Scan() {
+		seen[string(e.Key)] = verdict{deleted: e.Deleted}
 	}
-	return keys
+	for _, t := range s.tables {
+		entries, err := t.Scan()
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if _, ok := seen[string(e.Key)]; ok {
+				continue
+			}
+			seen[string(e.Key)] = verdict{deleted: e.Deleted}
+		}
+	}
+
+	out := make([]string, 0, len(seen))
+	for k, v := range seen {
+		if !v.deleted {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
-// Stats describes the store's current shape.
+// Count returns the number of live keys. Same cost as Keys.
+func (s *Store) Count() int { return len(s.Keys()) }
+
+// Stats describes the store's current shape. Every field here is cheap; the
+// live key count is not, so it lives on Count instead.
 type Stats struct {
-	Keys      int
-	LiveBytes int64
-	DeadBytes int64
-	LogBytes  int64
-	Seq       uint64
+	MemKeys  int   // keys buffered in the memtable, tombstones included
+	MemBytes int64 // payload held by the memtable
+	Tables   int   // SSTables on disk
+	SSTBytes int64 // total size of those tables
+	WALBytes int64 // unflushed log
+	Flushes  int   // flushes performed this session
+	Seq      uint64
 }
 
 // Stats returns a snapshot of the store's counters.
 func (s *Store) Stats() Stats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var live int64
-	for _, e := range s.index {
-		live += int64(e.size)
+
+	var sstBytes int64
+	for _, t := range s.tables {
+		if fi, err := os.Stat(t.Path()); err == nil {
+			sstBytes += fi.Size()
+		}
 	}
 	return Stats{
-		Keys:      len(s.index),
-		LiveBytes: live,
-		DeadBytes: s.dead,
-		LogBytes:  s.off,
-		Seq:       s.seq,
+		MemKeys:  s.mem.Len(),
+		MemBytes: s.mem.Bytes(),
+		Tables:   len(s.tables),
+		SSTBytes: sstBytes,
+		WALBytes: s.walOff,
+		Flushes:  s.flushes,
+		Seq:      s.seq,
 	}
 }
 
 // Close syncs and closes the store.
+//
+// The memtable is deliberately not flushed: the log already holds it durably,
+// and replaying on next open is both simpler and one less thing to get wrong on
+// a path that runs during shutdown.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -319,11 +497,23 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
-	if err := s.f.Sync(); err != nil {
-		s.f.Close()
-		return fmt.Errorf("anvil: sync on close: %w", err)
+
+	var firstErr error
+	if err := s.wal.Sync(); err != nil {
+		firstErr = fmt.Errorf("anvil: sync on close: %w", err)
 	}
-	return s.f.Close()
+	if err := s.wal.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	s.closeTables()
+	return firstErr
+}
+
+func (s *Store) closeTables() {
+	for _, t := range s.tables {
+		t.Close()
+	}
+	s.tables = nil
 }
 
 // syncDir fsyncs a directory so that files created inside it are durable.

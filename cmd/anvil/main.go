@@ -33,7 +33,7 @@ func main() {
 	defer s.Close()
 
 	st := s.Stats()
-	fmt.Printf("anvil · %s · %d keys · %d bytes", *dir, st.Keys, st.LogBytes)
+	fmt.Printf("anvil · %s · %d tables · %d keys buffered", *dir, st.Tables, st.MemKeys)
 	if !opts.Sync {
 		fmt.Print(" · \x1b[33msync disabled — writes are not durable\x1b[0m")
 	}
@@ -114,15 +114,19 @@ func run(s *anvil.Store, line string) (quit bool) {
 
 	case "stats":
 		st := s.Stats()
-		fmt.Printf("keys       %d\n", st.Keys)
-		fmt.Printf("live       %d bytes\n", st.LiveBytes)
-		fmt.Printf("dead       %d bytes\n", st.DeadBytes)
-		fmt.Printf("log        %d bytes\n", st.LogBytes)
-		fmt.Printf("seq        %d\n", st.Seq)
-		if st.LogBytes > 0 {
-			fmt.Printf("amplif.    %.2fx  (log size / live bytes)\n",
-				float64(st.LogBytes)/float64(max64(st.LiveBytes, 1)))
+		fmt.Printf("live keys    %d\n", s.Count())
+		fmt.Printf("memtable     %d keys, %d bytes\n", st.MemKeys, st.MemBytes)
+		fmt.Printf("sstables     %d files, %d bytes\n", st.Tables, st.SSTBytes)
+		fmt.Printf("wal          %d bytes unflushed\n", st.WALBytes)
+		fmt.Printf("flushes      %d this session\n", st.Flushes)
+		fmt.Printf("seq          %d\n", st.Seq)
+
+	case "flush":
+		if err := s.Flush(); err != nil {
+			fmt.Println("error:", err)
+			return false
 		}
+		fmt.Printf("flushed — %d sstables on disk\n", s.Stats().Tables)
 
 	case "help", "?":
 		fmt.Print(usage)
@@ -148,10 +152,14 @@ const usage = `commands:
   get <key>           read a key
   del <key>           delete a key
   keys                list live keys
-  stats               counters, including space amplification
+  stats               memtable, sstable and wal counters
+  flush               force the memtable out to an sstable now
   exit                quit
 
-the log is append-only and never compacted at this tier, so "stats" will show
-amplification climbing as you overwrite keys. that number is what tier 1 exists
-to bring back down.
+writes land in the wal, then a sorted memtable. at the size threshold the
+memtable becomes an immutable sstable and the wal is truncated. reads check the
+memtable first, then each sstable newest to oldest.
+
+nothing compacts those sstables yet, so overwriting the same key across several
+flushes leaves a copy in each. that is what tier 2 exists to fix.
 `
