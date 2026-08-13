@@ -1,4 +1,5 @@
 import Lenis from 'lenis';
+import 'lenis/dist/lenis.css'; // required by Lenis, not optional — see web/README.md
 import { Hero } from './hero.js';
 import './style.css';
 
@@ -152,69 +153,84 @@ function boot() {
   if (import.meta.env.DEV) window.__hero = hero;
 
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  let lenis = null;
-  if (!reduced) {
-    lenis = new Lenis({ duration: 1.1, smoothWheel: true });
-    const raf = (t) => {
-      lenis.raf(t);
-      requestAnimationFrame(raf);
-    };
-    requestAnimationFrame(raf);
+  const lenis = reduced ? null : new Lenis({ duration: 1.1, smoothWheel: true });
+
+  // Everything below reads these, so they are established before anything can
+  // fire. An earlier version called apply() above this line, which reached
+  // markActiveDot -> dots while dots was still in its temporal dead zone: the
+  // ReferenceError aborted the rest of boot(), so the observer below never ran
+  // and every chapter stayed at opacity 0.
+  let offset = 0;
+  const dots = [...document.querySelectorAll('.dot')];
+  const targets = dots.map((d) => document.getElementById(d.dataset.target));
+
+  function markActiveDot() {
+    const mid = offset + window.innerHeight / 2;
+    let active = 0;
+    targets.forEach((el, i) => {
+      if (el && el.offsetTop <= mid) active = i;
+    });
+    dots.forEach((d, i) => d.classList.toggle('on', i === active));
   }
 
   // The hero forms over the first two viewport heights, then holds.
-  //
-  // The scroll offset has to come from Lenis when Lenis is driving, not from
-  // window.scrollY: it runs its own animation loop and the window value lags
-  // behind — or stays put entirely — so reading it leaves the hero frozen at
-  // zero while the page visibly moves.
-  let scrollY = 0;
   const apply = () => {
-    hero.setProgress(scrollY / (window.innerHeight * 2));
+    hero.setProgress(offset / (window.innerHeight * 2));
     markActiveDot();
   };
-  if (lenis) {
-    lenis.on('scroll', (e) => {
-      scrollY = e.scroll ?? window.scrollY;
-      apply();
-    });
-  }
-  window.addEventListener(
-    'scroll',
-    () => {
-      if (!lenis) scrollY = window.scrollY;
-      apply();
-    },
-    { passive: true }
-  );
-  apply();
 
-  const dots = [...document.querySelectorAll('.dot')];
-  dots.forEach((d) =>
+  // One source of truth for the scroll position, sampled once a frame.
+  //
+  // It has to be Lenis's own value when Lenis is driving, not window.scrollY:
+  // Lenis animates toward the target in its own loop, so the window value lags
+  // it or — during a programmatic scrollTo — doesn't move at all, which leaves
+  // the hero frozen while the page visibly scrolls.
+  //
+  // Sampling in the frame loop rather than in Lenis's `scroll` event is what
+  // makes that reliable. The event only fires when Lenis itself changes the
+  // position, so a scroll it didn't originate updated nothing.
+  if (lenis) {
+    const frame = (t) => {
+      lenis.raf(t);
+      if (lenis.scroll !== offset) {
+        offset = lenis.scroll;
+        apply();
+      }
+      requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  } else {
+    window.addEventListener(
+      'scroll',
+      () => {
+        offset = window.scrollY;
+        apply();
+      },
+      { passive: true }
+    );
+  }
+  window.addEventListener('resize', apply);
+
+  dots.forEach((d, i) =>
     d.addEventListener('click', () => {
-      const el = document.getElementById(d.dataset.target);
+      const el = targets[i];
       if (!el) return;
       if (lenis) lenis.scrollTo(el);
       else el.scrollIntoView({ behavior: 'smooth' });
     })
   );
 
-  function markActiveDot() {
-    const mid = scrollY + window.innerHeight / 2;
-    let active = 0;
-    dots.forEach((d, i) => {
-      const el = document.getElementById(d.dataset.target);
-      if (el && el.offsetTop <= mid) active = i;
-    });
-    dots.forEach((d, i) => d.classList.toggle('on', i === active));
-  }
-
-  // Reveal chapters as they arrive.
+  // Reveal chapters as they arrive. The hidden state is keyed off this class,
+  // so the copy is only ever hidden once something is actually able to show it
+  // again — a JS failure leaves the page readable rather than blank.
+  document.documentElement.classList.add('js-reveal');
   const io = new IntersectionObserver(
     (entries) => entries.forEach((e) => e.target.classList.toggle('in', e.isIntersecting)),
     { threshold: 0.25 }
   );
   document.querySelectorAll('.chapter').forEach((c) => io.observe(c));
+
+  apply();
 }
 
 boot();

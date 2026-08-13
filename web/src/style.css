@@ -16,7 +16,10 @@
 
 * { box-sizing: border-box; }
 
-html { scroll-behavior: smooth; }
+/* No `scroll-behavior: smooth` here. Lenis sets scroll position itself every
+   frame, and the CSS property makes the browser animate toward each of those
+   positions independently — the two fight and the scroll stutters or stalls.
+   The no-Lenis path passes `behavior: 'smooth'` to scrollIntoView instead. */
 
 body {
   margin: 0;
@@ -142,11 +145,17 @@ h1 {
 .chapter-inner {
   max-width: 40rem;
   margin: 0 auto;
+}
+
+/* Hidden only once JS has confirmed it can reveal them again. Unconditional
+   `opacity: 0` here means any error before the observer is wired leaves the
+   entire page blank, which is exactly what happened once already. */
+.js-reveal .chapter-inner {
   opacity: 0;
   transform: translateY(26px);
   transition: opacity 0.75s ease, transform 0.75s ease;
 }
-.chapter.in .chapter-inner { opacity: 1; transform: none; }
+.js-reveal .chapter.in .chapter-inner { opacity: 1; transform: none; }
 
 .kicker {
   font-family: var(--mono);
@@ -277,7 +286,6 @@ footer {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  html { scroll-behavior: auto; }
-  .chapter-inner { opacity: 1; transform: none; transition: none; }
+  .js-reveal .chapter-inner { opacity: 1; transform: none; transition: none; }
   .scroll-hint { animation: none; opacity: 0.5; }
 }
