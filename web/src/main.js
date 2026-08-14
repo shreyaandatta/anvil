@@ -173,9 +173,14 @@ function boot() {
     dots.forEach((d, i) => d.classList.toggle('on', i === active));
   }
 
-  // The hero forms over the first two viewport heights, then holds.
+  // Progress spans the entire scrollable range, not a fixed number of viewport
+  // heights. Dividing by `innerHeight * 2` saturated at 1,642px on a page that
+  // scrolls 4,659px, so the hero sat frozen for the last two thirds of it.
+  const scrollRange = () =>
+    Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+
   const apply = () => {
-    hero.setProgress(offset / (window.innerHeight * 2));
+    hero.setProgress(offset / scrollRange());
     markActiveDot();
   };
 

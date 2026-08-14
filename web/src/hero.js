@@ -28,9 +28,24 @@ const LEVELS = [
   { n: 26000, y: -3.5, w: 9.0, d: 2.8, color: [0.29, 0.38, 0.52] },
 ];
 
-const FORM_START = 0.05;
-const FORM_END = 0.55;
+// Progress is 0..1 across the *whole* page, so the formation has to finish
+// early — it is the opening beat, not the entire story. The camera then keeps
+// descending through the levels for the rest of the scroll.
+const FORM_START = 0.02;
+const FORM_END = 0.2;
+
+// Once formed, the field dims so the chapter copy is readable over it. At full
+// brightness the text sits on top of 51k additive points and cannot be read.
+const DIM_START = 0.22;
+const DIM_END = 0.34;
+const DIM_FLOOR = 0.28;
+
 const EASE = 0.18;
+
+const smoothstep = (a, b, x) => {
+  const t = Math.max(0, Math.min(1, (x - a) / (b - a)));
+  return t * t * (3 - 2 * t);
+};
 
 function mulberry32(seed) {
   return function rand() {
@@ -126,6 +141,8 @@ const FRAG = /* glsl */ `
   varying vec3 vTint;
   varying float vGlow;
 
+  uniform float uDim;
+
   void main() {
     vec2 c = gl_PointCoord - vec2(0.5);
     float d = dot(c, c);
@@ -135,7 +152,7 @@ const FRAG = /* glsl */ `
     // Settled points burn a little brighter — the formation is the payoff, so
     // it should visibly arrive.
     vec3 col = vTint * (0.55 + vGlow * 0.75);
-    gl_FragColor = vec4(col, falloff * (0.35 + vGlow * 0.65));
+    gl_FragColor = vec4(col, falloff * (0.35 + vGlow * 0.65) * uDim);
   }
 `;
 
@@ -183,6 +200,7 @@ export class Hero {
     this.uniforms = {
       uForm: { value: 0 },
       uTime: { value: 0 },
+      uDim: { value: 1 },
       uPixelRatio: { value: this.pixelRatio },
     };
 
@@ -204,9 +222,12 @@ export class Hero {
     this.onResize();
 
     if (this.reduced) {
-      // One static frame of the formed tree, at the closing camera position.
+      // One static frame of the formed tree, from partway down the descent and
+      // already dimmed — nothing will scroll to dim it later, and the chapter
+      // copy sits over this frame for the whole page.
       this.uniforms.uForm.value = 1;
-      this.placeCamera(1);
+      this.uniforms.uDim.value = DIM_FLOOR;
+      this.placeCamera(0.45);
       this.renderer.render(this.scene, this.camera);
       return;
     }
@@ -222,12 +243,19 @@ export class Hero {
   }
 
   placeCamera(p) {
-    // Start high and wide looking down at the scatter, then descend past the
-    // memtable and settle looking along the levels.
-    const y = 7.5 - p * 7.0;
-    const z = 17 - p * 7.5;
-    this.camera.position.set(Math.sin(p * 0.9) * 2.4, y, z);
-    this.camera.lookAt(0, 1.6 - p * 2.2, 0);
+    // Start high and wide over the scatter, then sink past every level in turn
+    // — memtable at y=3.2 down to the deepest at y=-3.5 — so the descent lasts
+    // the whole page instead of finishing in the first two screens. Reading the
+    // page and sinking through the tree are the same motion.
+    const y = 8.0 - p * 12.5;
+    const z = 18.0 - p * 9.0;
+    this.camera.position.set(Math.sin(p * 2.2) * 3.0, y, z);
+    this.camera.lookAt(0, 3.2 - p * 7.2, 0);
+  }
+
+  /** Field brightness: full while forming, then down so copy stays readable. */
+  dimFor(p) {
+    return 1 - (1 - DIM_FLOOR) * smoothstep(DIM_START, DIM_END, p);
   }
 
   onResize() {
@@ -250,6 +278,7 @@ export class Hero {
 
     this.uniforms.uForm.value = form;
     this.uniforms.uTime.value = this.clock.getElapsedTime();
+    this.uniforms.uDim.value = this.dimFor(this.progress);
     this.placeCamera(this.progress);
 
     this.renderer.render(this.scene, this.camera);
