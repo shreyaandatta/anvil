@@ -13,16 +13,29 @@ import (
 	"strings"
 
 	"github.com/shreyaandatta/anvil"
+	"github.com/shreyaandatta/anvil/events"
 )
 
 func main() {
 	dir := flag.String("dir", "./anvil-data", "store directory")
 	noSync := flag.Bool("no-sync", false, "skip fsync on write (fast, and no longer durable)")
+	evSock := flag.String("events", "", "stream engine events as NDJSON on this Unix socket (watch with: nc -U <path>)")
 	flag.Parse()
 
 	opts := anvil.DefaultOptions()
 	if *noSync {
 		opts.Sync = false
+	}
+	if *evSock != "" {
+		opts.Events = events.NewBus(0)
+		srv, err := events.ListenUnix(*evSock, opts.Events)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "events:", err)
+			os.Exit(1)
+		}
+		defer srv.Close()
+		defer os.Remove(*evSock)
+		fmt.Printf("streaming events on %s\n", *evSock)
 	}
 
 	s, err := anvil.Open(*dir, opts)
@@ -120,6 +133,9 @@ func run(s *anvil.Store, line string) (quit bool) {
 		fmt.Printf("wal          %d bytes unflushed\n", st.WALBytes)
 		fmt.Printf("flushes      %d this session\n", st.Flushes)
 		fmt.Printf("seq          %d\n", st.Seq)
+		if st.EventsDropped > 0 {
+			fmt.Printf("events lost  %d (viewer fell behind; writes were not slowed)\n", st.EventsDropped)
+		}
 
 	case "flush":
 		if err := s.Flush(); err != nil {

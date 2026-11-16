@@ -116,6 +116,12 @@ hit — 19x.**
 
 ## Reproducing
 
-The harness lives outside the repo for now; it becomes a committed, seeded, CI-run suite at
-Tier 4, at which point this document gets rerun and replaced with numbers from a matrix
-rather than two configurations.
+The numbers above came from a scratch harness outside the repo. It has since been replaced
+by a committed, seeded one, [`cmd/crashtest`](../cmd/crashtest), which also overwrites and
+deletes (the scratch harness only ever wrote fresh keys) and runs nightly in CI:
+
+```bash
+go run ./cmd/crashtest -rounds 40 -sync=false -memtable 16384
+```
+
+This document gets rerun and replaced with numbers from that matrix at Tier 4.

@@ -39,6 +39,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/shreyaandatta/anvil/events"
 	"github.com/shreyaandatta/anvil/internal/memtable"
 	"github.com/shreyaandatta/anvil/internal/record"
 	"github.com/shreyaandatta/anvil/internal/sstable"
@@ -65,6 +66,11 @@ type Options struct {
 	// MemtableSize is the threshold in bytes of key and value payload at which
 	// the memtable is flushed to an SSTable. Zero means the default.
 	MemtableSize int64
+
+	// Events, if set, receives instrumentation events for the visualizer. Emit
+	// never blocks: when the bus is full, events are dropped and counted, so a
+	// slow or absent viewer cannot slow down a write. Nil disables it.
+	Events *events.Bus
 }
 
 // DefaultMemtableSize is the flush threshold when none is given.
@@ -95,6 +101,8 @@ type Store struct {
 	seq     uint64
 	flushes int
 	closed  bool
+
+	ev *events.Bus
 }
 
 // Open opens or creates a store in dir.
@@ -115,6 +123,7 @@ func Open(dir string, opts Options) (*Store, error) {
 		dir:  dir,
 		opts: opts,
 		mem:  memtable.New(),
+		ev:   opts.Events,
 	}
 
 	if err := s.openTables(); err != nil {
@@ -210,6 +219,7 @@ func (s *Store) replayWAL() error {
 	r := bufio.NewReaderSize(s.wal, 1<<16)
 
 	var off int64
+	var replayed int
 	for {
 		rec, n, err := record.Read(r)
 		if err == io.EOF {
@@ -223,6 +233,7 @@ func (s *Store) replayWAL() error {
 			if syncErr := s.wal.Sync(); syncErr != nil {
 				return fmt.Errorf("anvil: sync after truncate: %w", syncErr)
 			}
+			s.ev.Emit(events.Event{Kind: events.WALTruncate, Bytes: off})
 			break
 		}
 		if err != nil {
@@ -239,9 +250,11 @@ func (s *Store) replayWAL() error {
 			s.seq = rec.Seq
 		}
 		off += int64(n)
+		replayed++
 	}
 
 	s.walOff = off
+	s.ev.Emit(events.Event{Kind: events.WALReplay, Count: replayed, Bytes: off, Seq: s.seq})
 	return nil
 }
 
@@ -298,6 +311,15 @@ func (s *Store) write(op record.Op, key, value []byte) error {
 		s.mem.Delete(key)
 	}
 
+	if s.ev.Enabled() {
+		name := "put"
+		if op == record.OpDelete {
+			name = "del"
+		}
+		s.ev.Emit(events.Event{Kind: events.WALAppend, Seq: s.seq, Key: string(key), Op: name, Bytes: int64(n)})
+		s.ev.Emit(events.Event{Kind: events.MemtableWrite, Seq: s.seq, Key: string(key), Op: name, Bytes: s.mem.Bytes(), Count: s.mem.Len()})
+	}
+
 	if s.mem.Bytes() >= s.opts.MemtableSize {
 		return s.flushLocked()
 	}
@@ -314,6 +336,7 @@ func (s *Store) flushLocked() error {
 
 	id := s.nextID
 	path := filepath.Join(s.dir, tableName(id))
+	s.ev.Emit(events.Event{Kind: events.MemtableFlush, Count: s.mem.Len(), Bytes: s.mem.Bytes(), Table: tableName(id)})
 	w, err := sstable.NewWriter(path, s.mem.Len())
 	if err != nil {
 		return err
@@ -354,6 +377,14 @@ func (s *Store) flushLocked() error {
 	s.walOff = 0
 	s.mem = memtable.New()
 	s.flushes++
+
+	if s.ev.Enabled() {
+		var size int64
+		if fi, err := os.Stat(path); err == nil {
+			size = fi.Size()
+		}
+		s.ev.Emit(events.Event{Kind: events.SSTableCreated, Table: tableName(id), Bytes: size, Count: w.Count()})
+	}
 	return nil
 }
 
@@ -378,6 +409,7 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 
 	// The memtable holds the newest version of everything it knows about.
 	if val, deleted, found := s.mem.Get(key); found {
+		s.traceRead(key, "memtable", deleted)
 		if deleted {
 			return nil, ErrNotFound
 		}
@@ -388,18 +420,39 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 	// including when what it knows is a tombstone, which is what stops an older
 	// table's value from resurfacing.
 	for _, t := range s.tables {
+		// Asking the filter twice costs a few hashes, and only when someone is
+		// watching. It is what lets the visualizer show a probe stopping early.
+		if s.ev.Enabled() && !t.MayContain(key) {
+			s.ev.Emit(events.Event{Kind: events.BloomReject, Key: string(key), Table: filepath.Base(t.Path())})
+			continue
+		}
 		val, deleted, found, err := t.Get(key)
 		if err != nil {
 			return nil, err
 		}
 		if found {
+			s.traceRead(key, filepath.Base(t.Path()), deleted)
 			if deleted {
 				return nil, ErrNotFound
 			}
 			return val, nil
 		}
 	}
+	s.traceRead(key, "miss", false)
 	return nil, ErrNotFound
+}
+
+// traceRead emits where a Get was answered: "memtable", a table name, or
+// "miss". A tombstone answer is marked, since it ends the search too.
+func (s *Store) traceRead(key []byte, where string, tombstone bool) {
+	if !s.ev.Enabled() {
+		return
+	}
+	op := ""
+	if tombstone {
+		op = "del"
+	}
+	s.ev.Emit(events.Event{Kind: events.Read, Key: string(key), Detail: where, Op: op})
 }
 
 // Has reports whether key is present.
@@ -461,6 +514,8 @@ type Stats struct {
 	WALBytes int64 // unflushed log
 	Flushes  int   // flushes performed this session
 	Seq      uint64
+
+	EventsDropped uint64 // instrumentation events lost to a full buffer
 }
 
 // Stats returns a snapshot of the store's counters.
@@ -482,6 +537,8 @@ func (s *Store) Stats() Stats {
 		WALBytes: s.walOff,
 		Flushes:  s.flushes,
 		Seq:      s.seq,
+
+		EventsDropped: s.ev.Dropped(),
 	}
 }
 

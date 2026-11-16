@@ -1,0 +1,46 @@
+name: Crash suite
+
+# Slow by design, so it runs nightly instead of blocking pull requests.
+# This is the process-crash suite: SIGKILL, not power loss. It proves recovery
+# is correct, not that fsync discipline is. See results/crash_kill9.md.
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: 'Rounds per arm'
+        default: '1000'
+
+jobs:
+  crash:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        arm:
+          # Durable arm: the contract as stated. Slow, so few flushes.
+          - name: sync
+            flags: -sync=true -memtable 4096
+          # Fast arm: thousands of writes per round, so flushes are
+          # interrupted constantly. This is the arm that has found bugs.
+          - name: nosync
+            flags: -sync=false -memtable 16384
+    name: ${{ matrix.os }} · ${{ matrix.arm.name }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: build
+        run: go build -o crashtest ./cmd/crashtest
+      - name: crash
+        run: ./crashtest -rounds ${{ github.event.inputs.rounds || '1000' }} ${{ matrix.arm.flags }} -dir "$RUNNER_TEMP/store"
+      - name: keep the store on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crash-store-${{ matrix.os }}-${{ matrix.arm.name }}
+          path: ${{ runner.temp }}/store

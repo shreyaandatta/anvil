@@ -7,10 +7,11 @@ and a test suite whose job is to try to lose your data.
 Full design, scope tiers and roadmap: **[DESIGN.md](DESIGN.md)**.
 Landing page: **[anvilbysd.vercel.app](https://anvilbysd.vercel.app)**.
 
-> **Status: Tier 1 complete.** Write-ahead log, skip-list memtable, immutable SSTables with
-> per-table Bloom filters, and recovery from both a torn log and a partial table.
-> Compaction, the benchmark suite against SQLite/Pebble, and the visualizer are Tiers 2–5
-> and are not built yet. Everything claimed below is measured, and the measurements are in
+> **Status: Tier 1 complete, Tier 2 groundwork in.** Write-ahead log, skip-list memtable,
+> immutable SSTables with per-table Bloom filters, and recovery from both a torn log and a
+> partial table. The engine now emits a live event stream, a seeded crash harness lives in
+> [`cmd/crashtest`](cmd/crashtest), and compaction has a test contract waiting for it.
+> Compaction itself, the SQLite/Pebble benchmarks and the visualizer UI are not built yet. Everything claimed below is measured, and the measurements are in
 > [`results/`](results/).
 
 ---
@@ -65,6 +66,35 @@ defer db.Close()
 db.Put([]byte("key"), []byte("value"))
 val, err := db.Get([]byte("key"))
 ```
+
+## Watching it work
+
+```bash
+go run ./cmd/anvil -dir /tmp/anvil-demo -events /tmp/anvil.sock
+nc -U /tmp/anvil.sock          # in another terminal
+```
+
+Every write, flush, read and Bloom rejection comes out as one line of JSON:
+
+```
+{"kind":"wal_append","seq":1,"key":"name","op":"put","bytes":37}
+{"kind":"memtable_flush","bytes":18,"count":2,"table":"000000.sst"}
+{"kind":"sstable_created","bytes":120,"count":2,"table":"000000.sst"}
+{"kind":"bloom_reject","key":"nope","table":"000000.sst"}
+{"kind":"read","key":"nope","detail":"miss"}
+```
+
+That last pair is a Bloom filter turning a read away without touching the disk. This stream
+is what the visualizer will render.
+
+**The instrumentation is never allowed to slow down the database.** Events go into a
+bounded buffer, and when it is full they are dropped and counted (`stats` shows how many),
+never waited on. A slow viewer loses events; a write never waits for one. Observability
+that perturbs the system it observes is measuring something else.
+
+It is not free when someone *is* watching. With a live reader attached, an unsynced `Put`
+goes from ~2.1 µs to ~3.2 µs (two events per write, mean of 6 runs). With no reader
+attached it costs a nil check. Against a 2.8 ms synced write it does not register.
 
 ## How it works
 
@@ -146,7 +176,8 @@ without locks.
 go test ./...
 ```
 
-51 tests across five packages. Three of them are the point:
+67 tests across six packages, 9 of which are the compaction contract and skip until
+compaction exists (see below). Three of the rest are the point:
 
 **`TestTruncationAtEveryOffsetIsTorn`** — encodes a record, truncates it at every possible
 length, and asserts each one is reported as torn rather than silently decoded as something
@@ -161,6 +192,52 @@ rejected, and that every surviving value is correct rather than merely present.
 flush it into one table, delete it, flush the tombstone into a second table, and check the
 original value stays buried — before *and* after a reopen, where table ordering has to be
 re-established from filenames alone.
+
+### The compaction contract
+
+[`compact_test.go`](compact_test.go) was written *before* compaction, and every test in it
+skips while `Compact()` returns `ErrNotImplemented`. They are strategy-neutral (tiered,
+leveled or a full merge should all pass) and check that compaction agrees with a plain map
+across random workloads and reopens, never resurrects a delete, reclaims shadowed and deleted
+data, leaves the memtable alone, and leaves no orphaned files.
+
+They were checked against two throwaway reference compactions, kept out of the repo: both
+correct strategies pass, and a version that drops tombstones too early fails exactly the
+resurrection tests.
+
+## Crash harness
+
+```bash
+go run ./cmd/crashtest -rounds 200                         # the durable arm
+go run ./cmd/crashtest -rounds 200 -sync=false             # thousands of writes per round
+```
+
+A supervisor re-executes itself as a child that runs a seeded workload of puts **and
+deletes** over a 512-key space, so keys are overwritten and buried again and again across
+flushes. The child reports each write over a pipe only after it is acknowledged; the
+supervisor `SIGKILL`s it at a seeded random moment, reopens the store, and checks every key.
+Failures are classified rather than counted, because they mean different things:
+
+| Verdict | Meaning |
+|---|---|
+| `LOST` | an acknowledged value is missing |
+| `STALE` | an older acknowledged value came back instead of the newest |
+| `RESURRECTED` | an acknowledged delete was undone |
+| `PHANTOM` | a key nobody wrote exists |
+| `CORRUPT` | a value nobody wrote exists |
+
+Every value encodes the seed, round and op that wrote it, so a wrong value names the exact
+write it came from. A failure prints the command to replay it. It also calls `Compact()`
+every 500 writes, a no-op today, so kills will land mid-compaction the moment it exists.
+It runs nightly in CI ([`crash.yml`](.github/workflows/crash.yml)) on Linux and macOS.
+
+**The harness was checked by planting bugs.** Letting a table's tombstone fall through was
+caught as `RESURRECTED` in round 1; opening tables oldest-first was caught as `STALE`. And
+pointed at a deliberately naive throwaway compaction (publish the merged table, then delete
+the inputs one by one), it found the textbook bug within 40 rounds: a kill between the
+deletions left an old input behind, the merged table had already dropped the tombstone that
+hid it, and deleted keys came back. That is why compaction needs an atomic MANIFEST switch,
+and Tier 2 is now built against a harness that will catch it.
 
 ## Results
 
@@ -231,7 +308,7 @@ absent key against 2,108 ns for a hit, 19x.**
 |---|---|---|
 | 0 | Append-only log, in-memory index, crash recovery | **done** |
 | 1 | WAL + skip-list memtable + SSTables + bloom filters | **done** |
-| 2 | Compaction, MANIFEST, range iterators | next |
+| 2 | Compaction, MANIFEST, range iterators | **in progress:** event stream, crash harness and compaction contract done; compaction next |
 | 3 | Leveled vs tiered compaction, benchmarks vs SQLite/Pebble | |
 | 4 | Crash harness in CI + power-loss fault injection | |
 | 5 | Concurrency, group commit, snapshot reads | |

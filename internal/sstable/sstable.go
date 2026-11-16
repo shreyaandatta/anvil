@@ -382,6 +382,10 @@ func (r *Reader) Scan() ([]Entry, error) {
 	return out, nil
 }
 
+// MayContain asks the table's Bloom filter about key. False is certain: the
+// table does not hold it. True only means it might.
+func (r *Reader) MayContain(key []byte) bool { return r.filter.MayContain(key) }
+
 // Blocks reports how many data blocks the table has.
 func (r *Reader) Blocks() int { return len(r.index) }
 
