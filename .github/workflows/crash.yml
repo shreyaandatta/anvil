@@ -1,8 +1,13 @@
 name: Crash suite
 
 # Slow by design, so it runs nightly instead of blocking pull requests.
-# This is the process-crash suite: SIGKILL, not power loss. It proves recovery
-# is correct, not that fsync discipline is. See results/crash_kill9.md.
+#
+# Two suites, which prove different things:
+#   crash       SIGKILL at a random moment. Proves recovery is correct. Proves
+#               nothing about durability: the page cache survives a kill.
+#               See results/crash_kill9.md.
+#   power-loss  A simulated filesystem that drops whatever was not fsynced.
+#               Proves the fsync discipline. See results/power_loss.md.
 
 on:
   schedule:
@@ -12,6 +17,9 @@ on:
       rounds:
         description: 'Rounds per arm'
         default: '1000'
+      seeds:
+        description: 'Disks in the random power-loss run (four power losses each)'
+        default: '25000'
 
 jobs:
   crash:
@@ -44,3 +52,16 @@ jobs:
         with:
           name: crash-store-${{ matrix.os }}-${{ matrix.arm.name }}
           path: ${{ runner.temp }}/store
+
+  power-loss:
+    runs-on: ubuntu-latest
+    name: power loss · simulated
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+      - name: every crash point, and ${{ github.event.inputs.seeds || '25000' }} random disks
+        env:
+          ANVIL_POWERLOSS_SEEDS: ${{ github.event.inputs.seeds || '25000' }}
+        run: go test -count=1 -timeout 30m -run 'PowerLoss|SyncOff' -v .

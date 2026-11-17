@@ -26,10 +26,12 @@ import (
 	"errors"
 	"fmt"
 	"hash/crc32"
+	"io"
 	"os"
 	"sort"
 
 	"github.com/shreyaandatta/anvil/internal/bloom"
+	"github.com/shreyaandatta/anvil/internal/vfs"
 )
 
 const (
@@ -56,7 +58,8 @@ type Entry struct {
 
 // Writer builds an SSTable. Keys must be added in ascending order.
 type Writer struct {
-	f    *os.File
+	fs   vfs.FS
+	f    vfs.File
 	path string
 	tmp  string
 
@@ -94,12 +97,18 @@ const TmpSuffix = ".tmp"
 // expectedKeys sizes the Bloom filter. It comes from the memtable being
 // flushed, which already knows exactly how many keys it holds.
 func NewWriter(path string, expectedKeys int) (*Writer, error) {
+	return NewWriterFS(vfs.OS, path, expectedKeys)
+}
+
+// NewWriterFS is NewWriter on a given filesystem.
+func NewWriterFS(fsys vfs.FS, path string, expectedKeys int) (*Writer, error) {
 	tmp := path + TmpSuffix
-	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, err := fsys.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		return nil, fmt.Errorf("sstable: create: %w", err)
 	}
 	return &Writer{
+		fs:     fsys,
 		f:      f,
 		path:   path,
 		tmp:    tmp,
@@ -206,7 +215,7 @@ func (w *Writer) Close() error {
 	// Only now does the table become visible under its real name. Before this
 	// line a crash leaves debris that recovery deletes; after it, a complete
 	// table. There is no offset at which it leaves something in between.
-	if err := os.Rename(w.tmp, w.path); err != nil {
+	if err := w.fs.Rename(w.tmp, w.path); err != nil {
 		return fmt.Errorf("sstable: publish: %w", err)
 	}
 	return nil
@@ -219,7 +228,7 @@ func (w *Writer) Abort() {
 	}
 	w.aborted = true
 	w.f.Close()
-	os.Remove(w.tmp)
+	w.fs.Remove(w.tmp)
 }
 
 // Count reports how many entries have been added.
@@ -246,30 +255,33 @@ func (w *Writer) encodeIndex() []byte {
 
 // Reader reads an SSTable. It is safe for concurrent use.
 type Reader struct {
-	f      *os.File
+	f      vfs.File
 	index  []indexEntry
 	filter *bloom.Filter
 	path   string
 }
 
 // Open opens an SSTable, loading its index and Bloom filter into memory.
-func Open(path string) (*Reader, error) {
-	f, err := os.Open(path)
+func Open(path string) (*Reader, error) { return OpenFS(vfs.OS, path) }
+
+// OpenFS is Open on a given filesystem.
+func OpenFS(fsys vfs.FS, path string) (*Reader, error) {
+	f, err := fsys.OpenFile(path, os.O_RDONLY)
 	if err != nil {
 		return nil, fmt.Errorf("sstable: open: %w", err)
 	}
-	st, err := f.Stat()
+	size, err := f.Size()
 	if err != nil {
 		f.Close()
 		return nil, err
 	}
-	if st.Size() < footerSize {
+	if size < footerSize {
 		f.Close()
 		return nil, fmt.Errorf("%w: file shorter than footer", ErrCorrupt)
 	}
 
 	var footer [footerSize]byte
-	if _, err := f.ReadAt(footer[:], st.Size()-footerSize); err != nil {
+	if _, err := f.ReadAt(footer[:], size-footerSize); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("sstable: read footer: %w", err)
 	}
@@ -404,7 +416,7 @@ func appendCRC(payload []byte) []byte {
 	return out
 }
 
-func readBlock(f *os.File, offset uint64, length uint32) ([]byte, error) {
+func readBlock(f io.ReaderAt, offset uint64, length uint32) ([]byte, error) {
 	if length < 4 {
 		return nil, fmt.Errorf("%w: block shorter than its checksum", ErrCorrupt)
 	}
@@ -446,4 +458,124 @@ func decodeIndex(buf []byte) ([]indexEntry, error) {
 		off += 12
 	}
 	return out, nil
+}
+
+// ---------------------------------------------------------------- iterator
+
+// Iterator walks a table in key order, one data block in memory at a time.
+//
+// Scan loads a whole table at once, which is fine for a test and wrong for a
+// range read over a large store. The iterator reads a block only when it steps
+// into it.
+type Iterator struct {
+	r     *Reader
+	block int // index of the block held in buf
+	buf   []byte
+	off   int
+	cur   Entry
+	err   error
+}
+
+// Iter returns an iterator positioned before the first entry.
+func (r *Reader) Iter() *Iterator { return &Iterator{r: r, block: -1} }
+
+// Seek positions the iterator so that the next call to Next yields the first
+// entry whose key is >= key. A nil key means the start of the table.
+func (it *Iterator) Seek(key []byte) {
+	it.buf, it.off, it.err = nil, 0, nil
+	if len(key) == 0 || len(it.r.index) == 0 {
+		it.block = -1
+		return
+	}
+	// Rightmost block whose first key is <= key; the answer cannot start
+	// earlier than that. If every block starts after key, begin at the top.
+	i := sort.Search(len(it.r.index), func(i int) bool {
+		return bytes.Compare(it.r.index[i].firstKey, key) > 0
+	}) - 1
+	if i < 0 {
+		it.block = -1
+		return
+	}
+	if !it.load(i) {
+		return
+	}
+	// Step past the entries below key inside that block.
+	for it.off < len(it.buf) {
+		save := it.off
+		e, ok := it.decode()
+		if !ok {
+			return
+		}
+		if bytes.Compare(e.Key, key) >= 0 {
+			it.off = save
+			return
+		}
+	}
+}
+
+func (it *Iterator) load(i int) bool {
+	ie := it.r.index[i]
+	buf, err := readBlock(it.r.f, ie.offset, ie.length)
+	if err != nil {
+		it.err = err
+		return false
+	}
+	it.block, it.buf, it.off = i, buf, 0
+	return true
+}
+
+func (it *Iterator) decode() (Entry, bool) {
+	buf := it.buf
+	if it.off+9 > len(buf) {
+		it.err = fmt.Errorf("%w: block entry header overruns block", ErrCorrupt)
+		return Entry{}, false
+	}
+	keyLen := int(binary.LittleEndian.Uint32(buf[it.off : it.off+4]))
+	valLen := int(binary.LittleEndian.Uint32(buf[it.off+4 : it.off+8]))
+	del := buf[it.off+8] == 1
+	off := it.off + 9
+	if off+keyLen+valLen > len(buf) {
+		it.err = fmt.Errorf("%w: block entry overruns block", ErrCorrupt)
+		return Entry{}, false
+	}
+	it.off = off + keyLen + valLen
+	return Entry{Key: buf[off : off+keyLen], Value: buf[off+keyLen : off+keyLen+valLen], Deleted: del}, true
+}
+
+// Next advances to the next entry and reports whether there is one. It returns
+// false at the end of the table and on error; Err tells the two apart.
+func (it *Iterator) Next() bool {
+	if it.err != nil {
+		return false
+	}
+	for it.buf == nil || it.off >= len(it.buf) {
+		next := it.block + 1
+		if next >= len(it.r.index) {
+			return false
+		}
+		if !it.load(next) {
+			return false
+		}
+	}
+	e, ok := it.decode()
+	if !ok {
+		return false
+	}
+	it.cur = e
+	return true
+}
+
+// Entry returns the current entry. Its slices point into the block buffer and
+// are valid only until the next call to Next or Seek; copy them to keep them.
+func (it *Iterator) Entry() Entry { return it.cur }
+
+// Err returns the first error the iterator hit, if any.
+func (it *Iterator) Err() error { return it.err }
+
+// FirstKey returns the smallest key in the table, or nil if it is empty.
+func (r *Reader) FirstKey() []byte {
+	if len(r.index) == 0 {
+		return nil
+	}
+	return r.index[0].firstKey
 }

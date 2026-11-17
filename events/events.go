@@ -31,6 +31,7 @@ const (
 	SSTableCreated Kind = "sstable_created" // a table was durably published
 	SSTableRemoved Kind = "sstable_removed" // a table was deleted (compaction)
 	BloomReject    Kind = "bloom_reject"    // a filter answered "no" without touching disk
+	ProbeMiss      Kind = "probe_miss"      // a filter said "maybe", the table was read, the key was not there
 	Read           Kind = "read"            // a Get finished; Detail says where it was answered
 	CompactStart   Kind = "compaction_start"
 	CompactEnd     Kind = "compaction_end"
@@ -50,6 +51,8 @@ type Event struct {
 	Table  string   `json:"table,omitempty"`  // SSTable file name
 	Tables []string `json:"tables,omitempty"` // inputs to a compaction
 	Detail string   `json:"detail,omitempty"` // free-form, e.g. where a read was answered
+	First  string   `json:"first,omitempty"`  // smallest key in a table
+	Last   string   `json:"last,omitempty"`   // largest key in a table
 }
 
 // Bus is a bounded, drop-when-full event channel.

@@ -125,6 +125,62 @@ func run(s *anvil.Store, line string) (quit bool) {
 			fmt.Println(k)
 		}
 
+	case "scan":
+		// scan [start [end]]: keys in order, from start up to but not including end.
+		var start, end []byte
+		if f := strings.Fields(rest); len(f) > 0 {
+			start = []byte(f[0])
+			if len(f) > 1 {
+				end = []byte(f[1])
+			}
+		}
+		const limit = 100
+		n := 0
+		err := s.Scan(start, end, func(k, v []byte) bool {
+			if n == limit {
+				n++
+				return false
+			}
+			n++
+			fmt.Printf("%s = %s\n", k, clip(v, 60))
+			return true
+		})
+		switch {
+		case err != nil:
+			fmt.Println("error:", err)
+		case n == 0:
+			fmt.Println("(empty)")
+		case n > limit:
+			fmt.Printf("... stopped after %d keys; narrow the range to see more\n", limit)
+		}
+
+	case "tables":
+		tables, err := s.Tables()
+		if err != nil {
+			fmt.Println("error:", err)
+			return false
+		}
+		if len(tables) == 0 {
+			fmt.Println("(no sstables yet; \"flush\" writes the memtable out as one)")
+			return false
+		}
+		fmt.Println("newest first, which is the order a read checks them in:")
+		for _, t := range tables {
+			fmt.Printf("  %s  %8d bytes  %6d entries  %5d tombstones  %s .. %s\n",
+				t.Name, t.Bytes, t.Entries, t.Tombstones, clip([]byte(t.First), 24), clip([]byte(t.Last), 24))
+		}
+
+	case "compact":
+		err := s.Compact()
+		switch {
+		case errors.Is(err, anvil.ErrNotImplemented):
+			fmt.Println("compaction is not written yet; it is the next piece of the engine")
+		case err != nil:
+			fmt.Println("error:", err)
+		default:
+			fmt.Printf("compacted: %d sstables on disk\n", s.Stats().Tables)
+		}
+
 	case "stats":
 		st := s.Stats()
 		fmt.Printf("live keys    %d\n", s.Count())
@@ -156,11 +212,12 @@ func run(s *anvil.Store, line string) (quit bool) {
 	return false
 }
 
-func max64(a, b int64) int64 {
-	if a > b {
-		return a
+// clip shortens a value for display.
+func clip(b []byte, n int) string {
+	if len(b) <= n {
+		return string(b)
 	}
-	return b
+	return string(b[:n]) + "..."
 }
 
 const usage = `commands:
@@ -168,8 +225,11 @@ const usage = `commands:
   get <key>           read a key
   del <key>           delete a key
   keys                list live keys
+  scan [start [end]]  keys and values in order, from start up to end
   stats               memtable, sstable and wal counters
+  tables              every sstable: size, entries, tombstones, key range
   flush               force the memtable out to an sstable now
+  compact             merge sstables (not written yet)
   exit                quit
 
 writes land in the wal, then a sorted memtable. at the size threshold the
@@ -178,4 +238,6 @@ memtable first, then each sstable newest to oldest.
 
 nothing compacts those sstables yet, so overwriting the same key across several
 flushes leaves a copy in each. that is what tier 2 exists to fix.
+
+to watch all of this happen: go run ./cmd/anvil-viz
 `

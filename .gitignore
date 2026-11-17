@@ -9,3 +9,7 @@
 /testdata/scratch/
 
 .DS_Store
+
+# Local tooling
+/.claude/
+/anvil-viz-data/

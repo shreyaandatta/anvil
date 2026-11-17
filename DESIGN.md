@@ -97,13 +97,19 @@ even though nothing consumes them yet.
 **Tier 2 — compaction.** Size-tiered first (simpler). Tombstones. MANIFEST/CURRENT for
 atomic metadata updates. Range iterators via a merging iterator across levels. **Build the
 visualizer here** — compaction is where bugs stop being reproducible in a debugger, and
-watching it is how you'll find them.
+watching it is how you'll find them. *In progress: the visualizer (`cmd/anvil-viz`), range
+scans and the compaction contract tests are done. Compaction and the MANIFEST are next, by
+hand.*
 
 **Tier 3 — the interesting comparison.** Implement leveled compaction alongside tiered and
 measure write amplification on both. Reporting your own two strategies against each other
-is a stronger result than implementing one and citing a paper about the other.
+is a stronger result than implementing one and citing a paper about the other. *The
+benchmark against SQLite and Pebble is done (`bench/`, `results/bench.md`); the
+leveled-versus-tiered comparison waits on compaction.*
 
-**Tier 4 — the harness.** §6. This is the tier that makes the project.
+**Tier 4 — the harness.** §6. This is the tier that makes the project. **Done** — both
+suites: `cmd/crashtest` (SIGKILL) and `powerloss_test.go` (simulated power loss), nightly
+in CI. See `results/crash_kill9.md` and `results/power_loss.md`.
 
 **Tier 5 — concurrency.** Reader/writer separation, group commit, batched writes.
 Snapshot reads via sequence numbers.
@@ -141,6 +147,13 @@ disabled entirely** passes a `kill -9` suite with a perfect score.
 
 Testing real power loss means dropping un-fsynced writes: a FUSE layer or `dm-flakey` that
 discards anything not explicitly synced at the moment of the fault.
+
+*As built:* neither FUSE nor `dm-flakey`, because both are Linux-only and need root, which
+rules out a laptop and makes CI awkward. The engine does its file I/O through a small
+interface (`internal/vfs`), and the power-loss suite swaps in an in-memory filesystem that
+tracks what was fsynced, for file contents and for directory entries separately. Same
+fault model, runs anywhere in under a second, and it can cut the power before every single
+filesystem operation in turn, which a FUSE layer driven by wall-clock time cannot.
 
 So build **two** suites and label them honestly:
 

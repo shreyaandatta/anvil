@@ -54,19 +54,56 @@ const CHAPTERS = [
     body: `SIGKILL kills the process, not the machine. The page cache survives it, so
            every buffered write still lands. Anvil passes its crash suite with fsync
            disabled entirely — 19,462 acknowledged writes, none lost. That result measures
-           the recovery path and nothing else. Real power-loss testing means dropping
-           un-fsynced writes at the fault point, which isn't built yet, so no power-loss
-           claim is made.`,
+           the recovery path and nothing else. Testing durability means dropping the
+           writes that were never fsynced, and a killed process cannot do that.`,
     stat: { value: '19,462', label: 'acked writes surviving with fsync switched off' },
+  },
+  {
+    id: 'power',
+    kicker: 'So the power was cut',
+    title: 'Before every one of 412 disk operations, in turn.',
+    body: `The engine does its file I/O through one small interface. In the power-loss
+           suite that interface is a filesystem that remembers what was fsynced — file
+           contents and directory entries separately — and throws the rest away. Power is
+           cut before each filesystem operation of a workload in turn, then at random
+           across 25,000 disks. No acknowledged write was lost. The fsync-off store that
+           sailed through kill -9 loses data on the first cut, and four fsyncs deleted
+           from the engine one at a time were each caught. It is a simulation at the
+           filesystem layer, not a real power cut, and it says so.`,
+    stat: { value: '100,000', label: 'simulated power losses, 13.7M acknowledged writes, none lost' },
+  },
+  {
+    id: 'losses',
+    kicker: 'Against SQLite and Pebble',
+    title: 'It loses, and the losses are published.',
+    body: `A million keys, eight workloads, three runs each. Pebble scans ranges 10.7 times
+           faster, because Anvil does not compact yet and every scan has to merge thirty
+           overlapping tables. Overwrite every key five times and Anvil takes 5.49 times the
+           space of its live data, against Pebble's 1.57 — but writes each byte to disk 2.31
+           times, against Pebble's 6.69. That is the LSM trade-off measured from both ends,
+           and compaction is the knob between them. Random writes beat SQLite's B-tree by 16
+           times. Durable writes tie at about 3 ms, all waiting on the same fsync.`,
+    stat: { value: '5.49×', label: 'space amplification with no compaction, against Pebble’s 1.57×' },
+  },
+  {
+    id: 'watch',
+    kicker: 'The part you can see',
+    title: 'One command, and the tree is on screen.',
+    body: `<code>go run ./cmd/anvil-viz</code> opens a real store and draws it live: the
+           log filling, keys landing in the memtable in sorted order, a flush falling into
+           a new table, reads walking down the tables while Bloom filters turn them away.
+           Sequential keys make a staircase; random ones overlap. The instrumentation is
+           never in the write path — events go to a bounded buffer and are dropped, and
+           counted, when it is full.`,
   },
 ];
 
 const STATUS = [
   ['Tier 0', 'Append-only log, in-memory index, crash recovery', 'done'],
   ['Tier 1', 'WAL, skip-list memtable, SSTables, Bloom filters', 'done'],
-  ['Tier 2', 'Compaction, manifest, range iterators', 'next'],
-  ['Tier 3', 'Leveled vs tiered, benchmarks against SQLite and Pebble', ''],
-  ['Tier 4', 'Crash matrix in CI, power-loss fault injection', ''],
+  ['Tier 2', 'Range scans and the live visualizer are in. Compaction and the manifest are next.', 'next'],
+  ['Tier 3', 'Benchmarked against SQLite and Pebble. Leveled vs tiered waits on compaction.', 'next'],
+  ['Tier 4', 'Crash matrix in CI, simulated power loss', 'done'],
   ['Tier 5', 'Concurrency, group commit, snapshot reads', ''],
 ];
 
@@ -107,7 +144,7 @@ function render() {
             Bloom filters · crash recovery that has been tested by actually crashing it.</p>
           <div class="cta">
             <a class="btn primary" href="${REPO}">Read the code</a>
-            <a class="btn" href="${REPO}/blob/main/results/crash_kill9.md">The crash results</a>
+            <a class="btn" href="${REPO}/blob/main/results/power_loss.md">The power-loss results</a>
           </div>
         </div>
         <p class="scroll-hint">scroll</p>
@@ -129,7 +166,7 @@ function render() {
               </li>`
             ).join('')}
           </ul>
-          <p class="body small">51 tests across five packages, run under the race detector
+          <p class="body small">90 tests across eight packages, run under the race detector
             on Linux and macOS. No experimental number on this page was estimated — each one
             is in <a href="${REPO}/tree/main/results">results/</a> with the command that
             produced it.</p>

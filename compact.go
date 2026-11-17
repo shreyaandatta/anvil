@@ -32,8 +32,15 @@ var ErrNotImplemented = errors.New("anvil: not implemented yet")
 //     recovery do if the process dies between each pair of steps?
 //   - What happens to s.tables ordering? Reads rely on newest-first.
 //
-// Emit events.CompactStart / events.CompactEnd / events.SSTableRemoved via
-// s.ev so the visualizer can animate it.
+// Two things the surrounding tools rely on:
+//
+//   - Do every file operation through s.fs (and s.syncDir), never the os
+//     package directly. That is what lets the power-loss suite
+//     (powerloss_test.go) cut the power in the middle of a compaction and
+//     drop whatever was not fsynced. It calls Compact already.
+//   - Emit events.CompactStart (with Tables set to the inputs),
+//     events.SSTableCreated, events.SSTableRemoved and events.CompactEnd via
+//     s.ev. The visualizer animates compaction from exactly those.
 func (s *Store) Compact() error {
 	return ErrNotImplemented
 }

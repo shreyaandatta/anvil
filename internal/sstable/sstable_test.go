@@ -349,3 +349,81 @@ func BenchmarkGetAbsent(b *testing.B) {
 		r.Get([]byte(fmt.Sprintf("absent%08d", i)))
 	}
 }
+
+func TestIteratorWalksAndSeeks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "t.sst")
+	w, err := NewWriter(path, 2000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const n = 2000 // enough to span many blocks
+	for i := 0; i < n; i++ {
+		// Even keys only, so seeking to an odd key lands between entries.
+		if err := w.Add([]byte(fmt.Sprintf("k%06d", i*2)), []byte(fmt.Sprintf("v%d", i)), i%7 == 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if r.Blocks() < 4 {
+		t.Fatalf("only %d blocks; the test needs several", r.Blocks())
+	}
+
+	it := r.Iter()
+	i := 0
+	for it.Next() {
+		e := it.Entry()
+		if want := fmt.Sprintf("k%06d", i*2); string(e.Key) != want {
+			t.Fatalf("entry %d: key %q, want %q", i, e.Key, want)
+		}
+		if e.Deleted != (i%7 == 0) {
+			t.Fatalf("entry %d: deleted = %v", i, e.Deleted)
+		}
+		i++
+	}
+	if it.Err() != nil || i != n {
+		t.Fatalf("walked %d of %d entries, err %v", i, n, it.Err())
+	}
+
+	cases := []struct {
+		seek, want string
+		end        bool
+	}{
+		{"", "k000000", false},
+		{"a", "k000000", false},       // before everything
+		{"k000000", "k000000", false}, // exact, first
+		{"k000001", "k000002", false}, // between two entries
+		{"k001998", "k001998", false},
+		{"k001999", "k002000", false},
+		{"k003998", "k003998", false}, // exact, last
+		{"k003999", "", true},         // past the end
+		{"z", "", true},
+	}
+	for _, c := range cases {
+		it.Seek([]byte(c.seek))
+		ok := it.Next()
+		if c.end {
+			if ok {
+				t.Errorf("Seek(%q): got %q, want end of table", c.seek, it.Entry().Key)
+			}
+			continue
+		}
+		if !ok || string(it.Entry().Key) != c.want {
+			t.Errorf("Seek(%q): got %q (ok=%v), want %q", c.seek, it.Entry().Key, ok, c.want)
+		}
+	}
+	// Every key, found by seeking straight to it.
+	for i := 0; i < n; i += 37 {
+		k := fmt.Sprintf("k%06d", i*2)
+		it.Seek([]byte(k))
+		if !it.Next() || string(it.Entry().Key) != k {
+			t.Fatalf("Seek(%q) missed", k)
+		}
+	}
+}

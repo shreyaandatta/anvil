@@ -43,6 +43,7 @@ import (
 	"github.com/shreyaandatta/anvil/internal/memtable"
 	"github.com/shreyaandatta/anvil/internal/record"
 	"github.com/shreyaandatta/anvil/internal/sstable"
+	"github.com/shreyaandatta/anvil/internal/vfs"
 )
 
 // WALFile is the name of the write-ahead log inside the store directory.
@@ -71,6 +72,10 @@ type Options struct {
 	// never blocks: when the bus is full, events are dropped and counted, so a
 	// slow or absent viewer cannot slow down a write. Nil disables it.
 	Events *events.Bus
+
+	// FS is the filesystem the store lives on. Nil means the real one. The
+	// power-loss suite passes a filesystem that drops whatever was not fsynced.
+	FS vfs.FS
 }
 
 // DefaultMemtableSize is the flush threshold when none is given.
@@ -88,7 +93,8 @@ type Store struct {
 	dir  string
 	opts Options
 
-	wal    *os.File
+	fs     vfs.FS
+	wal    vfs.File
 	walOff int64
 
 	mem *memtable.Table
@@ -102,7 +108,16 @@ type Store struct {
 	flushes int
 	closed  bool
 
+	// Bytes written this session, for measuring write amplification.
+	loggedBytes int64 // appended to the write-ahead log
+	tableBytes  int64 // written into SSTables
+
 	ev *events.Bus
+
+	// infoMu guards info, the cache behind Tables. Tables are immutable, so a
+	// description computed once stays true for as long as the file exists.
+	infoMu sync.Mutex
+	info   map[string]TableInfo
 }
 
 // Open opens or creates a store in dir.
@@ -115,12 +130,17 @@ func Open(dir string, opts Options) (*Store, error) {
 	if opts.MemtableSize <= 0 {
 		opts.MemtableSize = DefaultMemtableSize
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	fsys := opts.FS
+	if fsys == nil {
+		fsys = vfs.OS
+	}
+	if err := fsys.MkdirAll(dir); err != nil {
 		return nil, fmt.Errorf("anvil: create dir: %w", err)
 	}
 
 	s := &Store{
 		dir:  dir,
+		fs:   fsys,
 		opts: opts,
 		mem:  memtable.New(),
 		ev:   opts.Events,
@@ -132,10 +152,10 @@ func Open(dir string, opts Options) (*Store, error) {
 
 	path := filepath.Join(dir, WALFile)
 	created := false
-	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+	if _, err := fsys.Stat(path); errors.Is(err, os.ErrNotExist) {
 		created = true
 	}
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o644)
+	f, err := fsys.OpenFile(path, os.O_RDWR|os.O_CREATE)
 	if err != nil {
 		s.closeTables()
 		return nil, fmt.Errorf("anvil: open wal: %w", err)
@@ -145,7 +165,7 @@ func Open(dir string, opts Options) (*Store, error) {
 	// Creating a file is not durable until the directory is fsynced. Syncing
 	// only the file leaves a store that can vanish entirely on power loss.
 	if created {
-		if err := syncDir(dir); err != nil {
+		if err := s.syncDir(); err != nil {
 			f.Close()
 			s.closeTables()
 			return nil, err
@@ -164,30 +184,27 @@ func Open(dir string, opts Options) (*Store, error) {
 // zero-padded ids, so sorting them descending puts the newest first — which is
 // the order reads must walk them in.
 func (s *Store) openTables() error {
-	ents, err := os.ReadDir(s.dir)
+	names, err := s.fs.ReadDir(s.dir)
 	if err != nil {
 		return fmt.Errorf("anvil: read dir: %w", err)
 	}
 
 	var ids []uint64
-	for _, e := range ents {
-		if e.IsDir() {
-			continue
-		}
+	for _, name := range names {
 		// Debris from a crash partway through a flush. Whatever it held is
 		// still in the write-ahead log — the log is truncated only after the
 		// table is renamed into place — so deleting it loses nothing.
 		//
 		// Leaving it would be worse than untidy: the store would try to open a
 		// half-written table on every start and refuse to come up at all.
-		if strings.HasSuffix(e.Name(), sstExt+sstable.TmpSuffix) {
-			os.Remove(filepath.Join(s.dir, e.Name()))
+		if strings.HasSuffix(name, sstExt+sstable.TmpSuffix) {
+			s.fs.Remove(filepath.Join(s.dir, name))
 			continue
 		}
-		if !strings.HasSuffix(e.Name(), sstExt) {
+		if !strings.HasSuffix(name, sstExt) {
 			continue
 		}
-		id, err := strconv.ParseUint(strings.TrimSuffix(e.Name(), sstExt), 10, 64)
+		id, err := strconv.ParseUint(strings.TrimSuffix(name, sstExt), 10, 64)
 		if err != nil {
 			continue // not one of ours
 		}
@@ -196,7 +213,7 @@ func (s *Store) openTables() error {
 	sort.Slice(ids, func(i, j int) bool { return ids[i] > ids[j] })
 
 	for _, id := range ids {
-		r, err := sstable.Open(filepath.Join(s.dir, tableName(id)))
+		r, err := sstable.OpenFS(s.fs, filepath.Join(s.dir, tableName(id)))
 		if err != nil {
 			s.closeTables()
 			return fmt.Errorf("anvil: open table %d: %w", id, err)
@@ -213,10 +230,11 @@ func tableName(id uint64) string { return fmt.Sprintf("%06d%s", id, sstExt) }
 
 // replayWAL rebuilds the memtable and truncates any torn tail.
 func (s *Store) replayWAL() error {
-	if _, err := s.wal.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("anvil: seek: %w", err)
+	size, err := s.wal.Size()
+	if err != nil {
+		return fmt.Errorf("anvil: size of wal: %w", err)
 	}
-	r := bufio.NewReaderSize(s.wal, 1<<16)
+	r := bufio.NewReaderSize(io.NewSectionReader(s.wal, 0, size), 1<<16)
 
 	var off int64
 	var replayed int
@@ -302,6 +320,7 @@ func (s *Store) write(op record.Op, key, value []byte) error {
 		}
 	}
 	s.walOff += int64(n)
+	s.loggedBytes += int64(n)
 
 	// The write is durable now. Only after that does it become visible.
 	switch op {
@@ -337,11 +356,12 @@ func (s *Store) flushLocked() error {
 	id := s.nextID
 	path := filepath.Join(s.dir, tableName(id))
 	s.ev.Emit(events.Event{Kind: events.MemtableFlush, Count: s.mem.Len(), Bytes: s.mem.Bytes(), Table: tableName(id)})
-	w, err := sstable.NewWriter(path, s.mem.Len())
+	w, err := sstable.NewWriterFS(s.fs, path, s.mem.Len())
 	if err != nil {
 		return err
 	}
-	for _, e := range s.mem.Scan() {
+	entries := s.mem.Scan()
+	for _, e := range entries {
 		if err := w.Add(e.Key, e.Value, e.Deleted); err != nil {
 			w.Abort()
 			return err
@@ -353,11 +373,11 @@ func (s *Store) flushLocked() error {
 		return err
 	}
 	// And the directory, or the file's existence is not durable.
-	if err := syncDir(s.dir); err != nil {
+	if err := s.syncDir(); err != nil {
 		return err
 	}
 
-	r, err := sstable.Open(path)
+	r, err := sstable.OpenFS(s.fs, path)
 	if err != nil {
 		return fmt.Errorf("anvil: reopen flushed table: %w", err)
 	}
@@ -377,13 +397,14 @@ func (s *Store) flushLocked() error {
 	s.walOff = 0
 	s.mem = memtable.New()
 	s.flushes++
+	size, _ := s.fs.Stat(path)
+	s.tableBytes += size
 
 	if s.ev.Enabled() {
-		var size int64
-		if fi, err := os.Stat(path); err == nil {
-			size = fi.Size()
-		}
-		s.ev.Emit(events.Event{Kind: events.SSTableCreated, Table: tableName(id), Bytes: size, Count: w.Count()})
+		s.ev.Emit(events.Event{
+			Kind: events.SSTableCreated, Table: tableName(id), Bytes: size, Count: w.Count(),
+			First: string(entries[0].Key), Last: string(entries[len(entries)-1].Key),
+		})
 	}
 	return nil
 }
@@ -436,6 +457,11 @@ func (s *Store) Get(key []byte) ([]byte, error) {
 				return nil, ErrNotFound
 			}
 			return val, nil
+		}
+		// The filter said "maybe" and the disk said no: a false positive, or a
+		// key outside the table's blocks. Either way a block read was paid for.
+		if s.ev.Enabled() {
+			s.ev.Emit(events.Event{Kind: events.ProbeMiss, Key: string(key), Table: filepath.Base(t.Path())})
 		}
 	}
 	s.traceRead(key, "miss", false)
@@ -515,6 +541,11 @@ type Stats struct {
 	Flushes  int   // flushes performed this session
 	Seq      uint64
 
+	// Session totals, for write amplification: bytes written to disk divided
+	// by the bytes of keys and values the caller asked to store.
+	BytesLogged int64 // appended to the write-ahead log
+	BytesTabled int64 // written into SSTables
+
 	EventsDropped uint64 // instrumentation events lost to a full buffer
 }
 
@@ -525,8 +556,8 @@ func (s *Store) Stats() Stats {
 
 	var sstBytes int64
 	for _, t := range s.tables {
-		if fi, err := os.Stat(t.Path()); err == nil {
-			sstBytes += fi.Size()
+		if size, err := s.fs.Stat(t.Path()); err == nil {
+			sstBytes += size
 		}
 	}
 	return Stats{
@@ -537,6 +568,9 @@ func (s *Store) Stats() Stats {
 		WALBytes: s.walOff,
 		Flushes:  s.flushes,
 		Seq:      s.seq,
+
+		BytesLogged: s.loggedBytes,
+		BytesTabled: s.tableBytes,
 
 		EventsDropped: s.ev.Dropped(),
 	}
@@ -573,19 +607,11 @@ func (s *Store) closeTables() {
 	s.tables = nil
 }
 
-// syncDir fsyncs a directory so that files created inside it are durable.
-//
-// On macOS, Go's File.Sync issues F_FULLFSYNC rather than plain fsync, so it
-// really does push through the drive's write cache. On Linux, fsync alone is
-// the correct call here.
-func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return fmt.Errorf("anvil: open dir for sync: %w", err)
-	}
-	defer d.Close()
-	if err := d.Sync(); err != nil {
-		return fmt.Errorf("anvil: sync dir: %w", err)
+// syncDir fsyncs the store directory so that files created, renamed or removed
+// inside it are durable. Syncing a file does not do this.
+func (s *Store) syncDir() error {
+	if err := s.fs.SyncDir(s.dir); err != nil {
+		return fmt.Errorf("anvil: %w", err)
 	}
 	return nil
 }

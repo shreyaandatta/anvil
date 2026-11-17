@@ -24,3 +24,38 @@ jobs:
         run: go vet ./...
       - name: test
         run: go test -race ./...
+
+  # The visualizer's bundle is committed so that `go run ./cmd/anvil-viz` needs
+  # no Node. This fails if someone changed viz/ and forgot to rebuild it.
+  viz:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: viz/package-lock.json
+      - name: install
+        run: npm ci --prefix viz
+      - name: typecheck and build
+        run: npm run build --prefix viz
+      - name: committed bundle is up to date
+        run: git diff --exit-code -- internal/vizui/dist || (echo "internal/vizui/dist is stale. Run npm run build in viz/ and commit it." && exit 1)
+
+  # The benchmark is its own module (it pulls in Pebble and SQLite). Build it so
+  # it cannot rot, but do not run it: timings on shared CI runners mean nothing.
+  bench:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: bench/go.mod
+          cache-dependency-path: bench/go.sum
+      - name: vet
+        working-directory: bench
+        run: go vet ./...
+      - name: smoke run
+        working-directory: bench
+        run: go run . -n 2000 -reads 1000 -scans 20 -durable 5 -passes 2 > /dev/null

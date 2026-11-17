@@ -7,12 +7,13 @@ and a test suite whose job is to try to lose your data.
 Full design, scope tiers and roadmap: **[DESIGN.md](DESIGN.md)**.
 Landing page: **[anvilbysd.vercel.app](https://anvilbysd.vercel.app)**.
 
-> **Status: Tier 1 complete, Tier 2 groundwork in.** Write-ahead log, skip-list memtable,
-> immutable SSTables with per-table Bloom filters, and recovery from both a torn log and a
-> partial table. The engine now emits a live event stream, a seeded crash harness lives in
-> [`cmd/crashtest`](cmd/crashtest), and compaction has a test contract waiting for it.
-> Compaction itself, the SQLite/Pebble benchmarks and the visualizer UI are not built yet. Everything claimed below is measured, and the measurements are in
-> [`results/`](results/).
+> **Status: Tier 1 complete; Tier 2 under way; Tier 4 done.** Write-ahead log, skip-list
+> memtable, immutable SSTables with per-table Bloom filters, range scans, and recovery from
+> both a torn log and a partial table. Two crash suites, one that kills the process and one
+> that simulates power loss, run nightly. A live visualizer draws the tree as it works, and
+> the engine is benchmarked against SQLite and Pebble with the losses published.
+> **Compaction is not written yet**; it has a test contract waiting for it. Everything claimed
+> below is measured, and the measurements are in [`results/`](results/).
 
 ---
 
@@ -21,11 +22,12 @@ Landing page: **[anvilbysd.vercel.app](https://anvilbysd.vercel.app)**.
 Stated first, because a contract you haven't written down can't be violated — or verified:
 
 > A `Put` or `Delete` that returns `nil` has been fsynced to the write-ahead log and will
-> survive process death.
+> survive process death and power loss.
 
 That holds when the store is opened with `Sync: true`, which is the default. With
-`Sync: false` a write becomes durable when the OS decides it is. That mode is ~290x faster
-and the contract above is simply false in it — see [Performance](#performance).
+`Sync: false` a write becomes durable when the OS decides it is. That mode is hundreds of
+times faster and the contract above is simply false in it, which the
+[power-loss suite](#power-loss-suite) demonstrates rather than asserts.
 
 ## Quick start
 
@@ -57,6 +59,9 @@ Two keys went out to an immutable table on disk; the third is still in the memta
 its record in the log. A read consults both and neither the reader nor the caller has to
 know which is which.
 
+The REPL also has `scan [start [end]]` for keys in order, `tables` to list every SSTable
+with its size, tombstone count and key range, and `compact`.
+
 As a library:
 
 ```go
@@ -65,9 +70,40 @@ defer db.Close()
 
 db.Put([]byte("key"), []byte("value"))
 val, err := db.Get([]byte("key"))
+
+// Every live key in [start, end), in order.
+db.Scan([]byte("user:"), []byte("user;"), func(k, v []byte) bool {
+    fmt.Printf("%s = %s\n", k, v)
+    return true // false stops early
+})
 ```
 
 ## Watching it work
+
+```bash
+go run ./cmd/anvil-viz
+# open http://127.0.0.1:7077
+```
+
+That opens a real store and draws it live. The log fills; each key lands in the memtable at
+its place in key order; at the threshold the memtable falls into a new table and the log
+empties. Tables are drawn newest first, each spanning its key range, so the shape of the
+workload is visible: sequential keys build a staircase of tables that never overlap, random
+keys build a stack where every table overlaps every other. Reads walk down the tables, and
+each Bloom filter that turns one away is marked where it happened. Tombstones are red.
+
+The panel on the right runs workloads (random, sequential, mixed, reads, overwrites,
+deletes) at a target rate, tries individual keys and shows how each read was answered,
+flushes, restarts the store so you can watch it replay its log, and toggles fsync so you can
+watch what durability costs. The numbers below the controls are measured from the event
+stream: write and read rates, the share of tables a Bloom filter let a read skip, block reads
+per get, and write and space amplification.
+
+The memtable limit is 32 KB here so that flushes come often enough to watch. The UI is
+React, TypeScript and Canvas, in [`viz/`](viz/); the built bundle is embedded in the Go
+binary, so running it needs no Node.
+
+The same stream is available raw, for anything else that wants it:
 
 ```bash
 go run ./cmd/anvil -dir /tmp/anvil-demo -events /tmp/anvil.sock
@@ -84,8 +120,7 @@ Every write, flush, read and Bloom rejection comes out as one line of JSON:
 {"kind":"read","key":"nope","detail":"miss"}
 ```
 
-That last pair is a Bloom filter turning a read away without touching the disk. This stream
-is what the visualizer will render.
+That last pair is a Bloom filter turning a read away without touching the disk.
 
 **The instrumentation is never allowed to slow down the database.** Events go into a
 bounded buffer, and when it is full they are dropped and counted (`stats` shows how many),
@@ -106,6 +141,12 @@ When the memtable passes its size threshold it is flushed to an SSTable.
 the key wins — *including when what it knows is a tombstone*, which is what stops a deleted
 key being resurrected by an older table underneath. Each table has a Bloom filter, so a
 table that does not hold the key usually costs no disk read at all.
+
+**Scan:** a k-way merge over the memtable and every table, each already sorted, through a
+heap that holds one entry per source. When several sources hold the same key the newest one
+decides, by the same rule as a read, and a tombstone hides the key and every older copy.
+Tables are read one block at a time, so a short scan of a large store reads a few blocks,
+not the store.
 
 **Flush:** write the memtable out in key order as an immutable SSTable → fsync it → rename
 it into place → fsync the directory → only then truncate the log.
@@ -157,7 +198,8 @@ without locks.
 
 - **Directory fsync.** Creating a file and fsyncing *the file* does not make the file's
   existence durable. The **directory** must be fsynced too, or the whole store can vanish.
-  Anvil does this on creation ([`anvil.go`](anvil.go), `syncDir`).
+  Anvil does this on creation and after every flush ([`anvil.go`](anvil.go), `syncDir`).
+  The power-loss suite proves it matters: delete either call and it reports lost writes.
 - **Torn tails are normal.** A crash can cut the log at any byte offset. Recovery must
   discard exactly the partial record and keep every whole one before it — verified at
   *every* possible offset, see below.
@@ -176,8 +218,10 @@ without locks.
 go test ./...
 ```
 
-67 tests across six packages, 9 of which are the compaction contract and skip until
-compaction exists (see below). Three of the rest are the point:
+90 tests across eight packages, 9 of which are the compaction contract and skip until
+compaction exists (see below). They include the [power-loss suite](#power-loss-suite), range
+scans checked against a sorted map across hundreds of random ranges, and the visualizer
+server's API. Three of the rest are the point:
 
 **`TestTruncationAtEveryOffsetIsTorn`** — encodes a record, truncates it at every possible
 length, and asserts each one is reported as torn rather than silently decoded as something
@@ -239,6 +283,32 @@ deletions left an old input behind, the merged table had already dropped the tom
 hid it, and deleted keys came back. That is why compaction needs an atomic MANIFEST switch,
 and Tier 2 is now built against a harness that will catch it.
 
+## Power-loss suite
+
+```bash
+go test -run 'PowerLoss|SyncOff' -v .
+```
+
+The crash harness cannot test durability, for the reason given under
+[Crash survival](#crash-survival): a killed process leaves the page cache behind. So the
+engine does its file I/O through one small interface ([`internal/vfs`](internal/vfs)), and
+this suite runs it on an in-memory filesystem that remembers what was fsynced, for file
+contents and for directory entries separately, and throws the rest away when the power is
+cut. The write in progress at the cut can land half-written. A second mode also keeps a
+random part of what was never synced, the way real disks do.
+
+It cuts the power **before every single filesystem operation** of a fixed workload in turn,
+then at random points across thousands of disks, four cuts each, some of them landing during
+recovery from the cut before. After each one the store is reopened and checked against every
+acknowledged write, by point read and by range scan.
+
+**It was checked by breaking things.** It must report lost writes when the store runs with
+`Sync: false`, when the disk ignores file fsyncs, and when it ignores directory fsyncs, and
+it does in every run. Then the engine itself was broken, one fsync deleted at a time: each
+missing fsync was caught (`LOST`, `STALE`, `RESURRECTED`, or a store that would not open),
+except the fsync after cutting a torn tail off the log, which the suite correctly showed is
+not needed. Full method: [`results/power_loss.md`](results/power_loss.md).
+
 ## Results
 
 ### Crash survival
@@ -263,13 +333,69 @@ all.** `SIGKILL` kills the process; the OS page cache survives it and every buff
 still lands. A store with no fsync discipline whatsoever passes this suite perfectly.
 
 What the suite *does* prove is that the recovery and truncation logic is correct — which is
-worth having, and is not the same claim. Testing real power loss requires dropping
-un-fsynced writes at the fault point (a FUSE layer or `dm-flakey`). That's Tier 4 and it is
-**not done yet**, so no power-loss claim is made here.
+worth having, and is not the same claim. Durability needs the next section.
 
-### Performance
+### Power loss
 
-`go test -bench=. -benchtime=2000x` · Apple Silicon, APFS, 100-byte values.
+Simulated at the filesystem layer by the [power-loss suite](#power-loss-suite). Full method
+and limits: [`results/power_loss.md`](results/power_loss.md).
+
+| Run | Power losses | Acked writes checked | Lost | Store failed to open |
+|---|---|---|---|---|
+| Every crash point of one workload, lose everything unsynced | 412 | 29,090 | **0** | **0** |
+| Every crash point, keep a random part of what was unsynced | 412 | 29,090 | **0** | **0** |
+| 25,000 random disks, four cuts each | 100,000 | 13,677,122 | **0** | **0** |
+| The same store with `Sync: false` | 40 runs | | **lost writes in all 40** | |
+
+The last row is the second row of the `kill -9` table, the configuration that lost nothing to
+forty hard kills. One power cut is enough. This is a simulation, not a real power cut: it
+proves the engine asks for durability at every point it needs it, and takes the operating
+system at its word that an fsync that returned is durable.
+
+### Against SQLite and Pebble
+
+A million keys, eight workloads, three runs each, through one interface. Full tables, the
+fairness decisions and the caveats: [`results/bench.md`](results/bench.md). The laptop was
+under load from other apps during the run, so the ranges are wide, and only differences
+well outside them are called here.
+
+**The headline is a pair of counts, which load cannot affect.** After writing every key five
+times:
+
+| | Space amplification | Write amplification |
+|---|---|---|
+| Anvil | **5.49×** | **2.31×** |
+| Pebble | 1.57× | 6.69× |
+
+Anvil writes each byte twice (log, then table) and never again, which is the floor for a
+design with a write-ahead log. But it never cleans up either, so all five versions of every
+key are still on disk. Pebble rewrites data nearly three times as often, and stays close to
+its live size however often keys are overwritten. That is the LSM trade-off, measured from
+both ends, and compaction is the knob between them. Anvil does not have the knob yet.
+
+| Workload | Anvil | Pebble | SQLite |
+|---|---|---|---|
+| Range scan, 100 keys | 5,720 /s | **61,119 /s** (10.7×) | 11,959 /s |
+| Sequential write | 289,420 /s | **681,271 /s** (2.4×) | 51,629 /s |
+| Random write | 250,372 /s | 350,268 /s | 15,538 /s (Anvil 16× faster) |
+| Random read | 125,680 /s | 172,986 /s | 121,950 /s |
+| Durable write (fsync each) | 375 /s | 300 /s | 332 /s |
+
+**Range scans are the big loss, and they should be.** After a million random writes Anvil
+holds about thirty tables, every one spanning the whole key range, so a scan merges all of
+them. A Bloom filter cannot rule a table out of a range. Pebble's lower levels do not
+overlap. **Random reads are within noise of each other**, which is not what LSM theory
+predicts against a B-tree. The data fits in memory and the Bloom filters cut each read to
+about one block; the penalty shows in Anvil's read latency tail and would show in the median
+once the data outgrew memory, which this does not test. **Random writes are where an LSM
+tree earns its keep**: appending beats a B-tree modifying pages in place by 16×. **Durable
+writes are a three-way tie at about 3 ms**, because all three wait on the same
+`F_FULLFSYNC`.
+
+### Micro-benchmarks
+
+`go test -bench=. -benchtime=2000x` · Apple Silicon, APFS, 100-byte values. Measured at
+Tier 1.
 
 | Operation | ns/op | ops/sec |
 |---|---|---|
@@ -294,13 +420,21 @@ absent key against 2,108 ns for a hit, 19x.**
   single biggest limitation at this tier and it is what Tier 2 exists to fix.
 - **Reads degrade linearly with table count.** Bloom filters make each miss cheap, not
   free. There are no levels yet, so there is no bound on how many tables a read may touch.
-- **`Keys()` and `Count()` scan everything.** They merge the memtable with every table.
-  Fine for tests and small stores; Tier 2's iterators make it cheap.
+  Range scans pay for it in full: a filter cannot rule a table out of a range.
+- **No block cache.** Every block read is a system call. The operating system's page cache
+  keeps it from being a disk read on a store that fits in memory.
+- **`Keys()` and `Count()` scan everything.** They are kept for tests; use `Scan`.
 - **Flushes are synchronous.** A write that triggers a flush pays for the whole flush.
+- **One writer at a time.** No group commit, so each durable write pays a full fsync alone.
+  That caps durable writes near 350 a second on this laptop, the same as SQLite and Pebble
+  without batching.
 - Single node. No replication, no transactions, no secondary indexes.
-- **No power-loss testing.** See above — `kill -9` is a process-crash test only.
-- Benchmarked at megabytes, not terabytes. Behaviour at scale is untested and unclaimed.
-- Not compared against SQLite or Pebble yet. It will lose; that comparison is Tier 3.
+- **Power loss is simulated, not real.** The suite models what POSIX promises about
+  fsync. A drive that lies about fsync, or a filesystem bug, is outside it.
+- Benchmarked to a million keys, about 110 MB of data, which fits in memory. Larger than
+  memory is untested and unclaimed.
+- **Single-threaded benchmarks.** Pebble is built for concurrent access and Anvil is not; a
+  concurrent benchmark would widen the gap.
 
 ## Roadmap
 
@@ -308,9 +442,9 @@ absent key against 2,108 ns for a hit, 19x.**
 |---|---|---|
 | 0 | Append-only log, in-memory index, crash recovery | **done** |
 | 1 | WAL + skip-list memtable + SSTables + bloom filters | **done** |
-| 2 | Compaction, MANIFEST, range iterators | **in progress:** event stream, crash harness and compaction contract done; compaction next |
-| 3 | Leveled vs tiered compaction, benchmarks vs SQLite/Pebble | |
-| 4 | Crash harness in CI + power-loss fault injection | |
+| 2 | Compaction, MANIFEST, range iterators | **in progress:** range scans, live visualizer and compaction contract done; compaction and MANIFEST next |
+| 3 | Leveled vs tiered compaction, benchmarks vs SQLite/Pebble | **benchmarks done;** leveled vs tiered waits on compaction |
+| 4 | Crash harness in CI + power-loss fault injection | **done** |
 | 5 | Concurrency, group commit, snapshot reads | |
 
 Built by [Shreyaan Datta](https://github.com/shreyaandatta).
