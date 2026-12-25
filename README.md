@@ -7,6 +7,10 @@ and a test suite whose job is to try to lose your data.
 Full design, scope tiers and roadmap: **[DESIGN.md](DESIGN.md)**.
 Landing page: **[anvilbysd.vercel.app](https://anvilbysd.vercel.app)**.
 
+![The live visualizer: writes fill the memtable, each flush adds a table, and reads check the tables newest first](docs/demo.gif)
+
+<sub>A real store running under `go run ./cmd/anvil-viz`, with a 4 KB memtable so flushes come quickly.</sub>
+
 > **Status: Tier 1 complete; Tier 2 under way; Tier 4 done.** Write-ahead log, skip-list
 > memtable, immutable SSTables with per-table Bloom filters, range scans, and recovery from
 > both a torn log and a partial table. Two crash suites, one that kills the process and one
@@ -79,6 +83,8 @@ db.Scan([]byte("user:"), []byte("user;"), func(k, v []byte) bool {
 ```
 
 ## Watching it work
+
+![The visualizer with the tree on the left and the workload, key and store controls on the right](docs/visualizer.png)
 
 ```bash
 go run ./cmd/anvil-viz
